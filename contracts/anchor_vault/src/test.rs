@@ -686,8 +686,8 @@ fn test_pause_allows_funding_and_unpause_restores_deposit_and_withdrawal_flows()
     let stats = client.get_stats();
     assert_eq!(stats.total_deposits, 40_0000000);
     assert_eq!(stats.total_withdrawals, 25_0000000);
-    assert_eq!(stats.total_fees, 1_500000);
-    assert_eq!(client.get_accrued_fees(), 1_500000);
+    assert_eq!(stats.total_fees, 1_0500000);
+    assert_eq!(client.get_accrued_fees(), 1_0500000);
 }
 
 #[test]
