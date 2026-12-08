@@ -6,7 +6,7 @@
 
 **Local Stellar Anchor & Soroban Settlement Sandbox — deterministic SEP-1/10/12/24/38 engine, chaos fault injector, HMAC webhook replay console, and Soroban settlement vault.**
 
-- **Live Inspector Demo:** [`https://sepbox.vercel.app`](https://sepbox.vercel.app) *(runs immediately in Browser Sandbox Mode — zero local setup)*
+- **Live Inspector Demo:** [`https://sepbox.vercel.app`](https://sepbox.vercel.app) *(opens with the offline quickstart banner and one-click Preview Mode for sample SEP traffic — zero local setup)*
 - **Soroban Testnet Vault (`anchor_vault`):** [`CDZ6RWOXAOBBUWHH2PPRJ3USN7TD4S2JEY7LUOZIZEV34MMAAOTRZWSK`](https://stellar.expert/explorer/testnet/contract/CDZ6RWOXAOBBUWHH2PPRJ3USN7TD4S2JEY7LUOZIZEV34MMAAOTRZWSK) · [Contract Spec](contracts/README.md)
 - **Contributing:** See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [open issues](https://github.com/sepbox-dev/sepbox/issues?q=is%3Aissue+is%3Aopen)
 
@@ -14,9 +14,9 @@
 
 | Component | Stack | Role |
 | :--- | :--- | :--- |
-| [`engine/`](engine) | Python 3.12, FastAPI, SQLAlchemy 2, Alembic, `stellar-sdk`, PyJWT | Deterministic SEP-1/10/12/24/38 endpoints, PostgreSQL `SELECT ... FOR UPDATE` state machines, route-scoped chaos middleware, and HMAC-SHA256 webhook replay. |
+| [`engine/`](engine) | Python 3.12, FastAPI, SQLAlchemy 2, Alembic, `stellar-sdk`, PyJWT | Deterministic SEP-1/10/12/24/38 endpoints, PostgreSQL `SELECT ... FOR UPDATE` state machines, route-scoped chaos middleware, traffic request replay, and HMAC-SHA256 webhook replay. |
 | [`contracts/`](contracts) | Rust, `soroban-sdk 29.0.1`, `stellar-cli` | `anchor_vault` Soroban smart contract enforcing `tx_id` idempotency, SAC token custody, role separation, fee sweeps, and emergency pause. |
-| [`inspector/`](inspector) | Next.js 16, React 19, TypeScript, Tailwind CSS v4 | 3-pane debugging workbench for live/sandbox traffic inspection, SEP-10 JWT & Stellar entity extraction, cURL export, chaos controls, and webhook replay. |
+| [`inspector/`](inspector) | Next.js 16, React 19, TypeScript, Tailwind CSS v4 | 3-pane debugging workbench for live/preview traffic inspection, one-click request replay, SEP-10 JWT & Stellar entity extraction, cURL export, chaos controls, and webhook replay. |
 
 ### 60-Second Local Quickstart
 
@@ -63,9 +63,9 @@ The Soroban `anchor_vault` settlement contract is deployed, initialized, funded,
 
 ## Quickstart
 
-### Option A — 30-Second UI Preview (No Docker)
+### Option A — Hosted Preview Mode vs. Local Engine (No Docker)
 
-Explore the Inspector Workbench immediately in **Browser Sandbox Mode** (Node.js `24+`):
+Open [`https://sepbox.vercel.app`](https://sepbox.vercel.app) directly, or run the Inspector UI locally (Node.js `24+`):
 
 ```bash
 cd inspector
@@ -73,7 +73,12 @@ npm install
 npm run dev
 ```
 
-Open **`http://localhost:3000`**. When `http://localhost:8000` is unreachable, the workbench automatically enters Browser Sandbox Mode with seeded SEP lifecycle traffic, an injected `503` fault example, interactive Chaos fault controls, Endpoint Probe simulation, and HMAC-SHA256 Webhook replay.
+On load, the workbench probes `GET /admin/info` on `NEXT_PUBLIC_ENGINE_URL` (default `http://localhost:8000`). When no local engine is reachable:
+
+- The header displays **`ENGINE OFFLINE`** and shows the dismissible offline quickstart banner with the target engine URL, a copyable `docker compose up --build` command, **`Retry`**, and **`Load Sample SEP Traffic (Preview Mode)`**.
+- Entering **Preview Mode** (**`Preview Data (Engine Offline)`**) loads seeded `SEP-10`, `SEP-24`, and `SEP-38` traffic (plus sample webhook records) so visitors can inspect headers, payloads, decoded SEP-10 JWTs, Stellar entities, and cURL exports without running Docker.
+- Live-only actions — **Probe**, traffic **Replay**, clearing traffic, **Chaos** rule mutations, and **Webhook** mutations/replay — remain safely disabled with tooltips until a local engine is connected.
+- While offline, the workbench polls engine reachability in the background and automatically exits Preview Mode into **`LIVE ENGINE`** once a local engine starts.
 
 ### Option B — Full Stack (Docker Compose)
 
@@ -88,7 +93,7 @@ docker compose up --build
 
 - PostgreSQL 16 starts with readiness checks, Alembic applies migrations (`0001`–`0003`) on startup, and the engine exposes `GET /ready` (database readiness check) and `GET /admin/info` (service metadata, supported SEPs, and Soroban `anchor_vault` contract ID).
 - **Anchor Engine API:** `http://localhost:8000` (OpenAPI docs at `http://localhost:8000/docs`)
-- **Inspector Workbench:** `http://localhost:3000` (switches from `SANDBOX` to `LIVE ENGINE` automatically)
+- **Inspector Workbench:** `http://localhost:3000` (switches automatically from `ENGINE OFFLINE` / Preview Mode to `LIVE ENGINE` when the engine responds)
 
 Run the end-to-end cryptographic demo flow (`SEP-1` -> `SEP-10` -> `SEP-12` -> `SEP-38` -> `SEP-24`) inside the running engine container:
 
@@ -127,17 +132,17 @@ flowchart LR
 
 | Directory | Stack | Responsibility |
 | :--- | :--- | :--- |
-| `engine/` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic, `stellar-sdk`, PyJWT | Real SEP-1/10/12/24/38 endpoints, row-locked state machines, chaos middleware, HMAC-SHA256 webhook dispatcher, and traffic ring buffer. |
+| `engine/` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic, `stellar-sdk`, PyJWT | Real SEP-1/10/12/24/38 endpoints, row-locked state machines, chaos middleware, HMAC-SHA256 webhook dispatcher, traffic ring buffer, and in-process request replay. |
 | `contracts/` | Rust, `soroban-sdk 29.0.1`, `stellar-cli` | `anchor_vault` smart contract handling SAC token liquidity, `tx_id` idempotent deposit/withdrawal settlement, operator rotation, and pause circuit breaker. |
-| `inspector/` | Next.js 16, React 19, TypeScript, Tailwind CSS v4 | 3-pane master-detail developer workbench for live traffic inspection, cURL export, chaos fault control, and webhook delivery replay. |
+| `inspector/` | Next.js 16, React 19, TypeScript, Tailwind CSS v4 | 3-pane master-detail developer workbench for live/preview traffic inspection, request replay, cURL export, chaos fault control, and webhook delivery replay. |
 | `scripts/` | Python (`httpx`, `stellar-sdk`) | End-to-end cryptographic protocol runner (`demo_flow.py`) exercising the full anchor lifecycle against a running engine. |
 
 ### Inspector Workbench Highlights
 
 Built on a high-density dark workbench system ([`inspector/DESIGN.md`](inspector/DESIGN.md)) using Radix UI primitives, `Geist`, and `JetBrains Mono` (`tabular-nums`):
 
-- **44px Telemetry Header:** Live vs. Sandbox status badge, inline `REQ` / `5XX` / `CHAOS` telemetry, clickable Soroban Testnet Vault pill (sourced from `GET /admin/info` with Stellar Expert link), `Probe` modal, and `?` shortcuts dialog.
-- **3-Pane Master-Detail Layout:** Flush `40px` sub-headers across the left `Chaos | Webhooks` control bay, center `32px` Vercel-Logs-style traffic stream, and right `Overview | Headers | Body | cURL` inspector (with Radix `RequestDrawer` on narrower viewports).
+- **44px Telemetry Header:** `LIVE ENGINE` / `ENGINE OFFLINE` / `Preview Data (Engine Offline)` status badge, inline `REQ` / `5XX` / `CHAOS` telemetry, clickable Soroban Testnet Vault pill (sourced from `GET /admin/info` with Stellar Expert link), `Probe` modal, and `?` shortcuts dialog.
+- **3-Pane Master-Detail Layout:** Flush `40px` sub-headers across the left `Chaos | Webhooks` control bay, center `32px` Vercel-Logs-style traffic stream, and right `Overview | Headers | Body | cURL` inspector with one-click **Replay** and inline **Replay Result** preview (plus Radix `RequestDrawer` on narrower viewports).
 - **Keyboard-First Navigation:** `j` / `k` to step through requests, `/` to focus search, `c` to copy cURL, `r` to refresh, `P` to pause/resume polling, `Esc` to clear selection, and `?` for shortcuts.
 
 ### Protocol & Control Plane Matrix
@@ -151,7 +156,16 @@ Built on a high-density dark workbench system ([`inspector/DESIGN.md`](inspector
 | **SEP-24 Interactive** | `GET /sep24/info`, `POST /sep24/transactions/{deposit,withdraw}/interactive`, `GET /transaction(s)`, `POST /transactions/{id}/advance` | Deterministic deposit and withdrawal state machines protected by PostgreSQL `SELECT ... FOR UPDATE` row locking and linked `SEP-38` quotes. |
 | **Chaos Engine** | `GET / PUT /admin/chaos`, `POST /admin/chaos/reset` | Inject configurable latency, HTTP status failures (`429`/`500`/`502`/`503`/`504`), or truncated JSON on any route prefix while keeping `/health`, `/ready`, and `/admin/*` protected. |
 | **Signed Webhooks** | `GET / POST / DELETE /admin/webhooks`, `GET /deliveries`, `POST /deliveries/{id}/replay` | Dispatches `sep24.transaction.updated` events signed with timestamped `X-SEPBox-Signature: t=...,v1=<hmac_sha256>`, persisted to PostgreSQL with one-click replay. |
-| **Telemetry & Health** | `GET /health`, `GET /ready`, `GET /admin/info`, `GET / DELETE /admin/traffic`, `GET /admin/overview` | Readiness probe, Soroban vault/SEP metadata, 200-request traffic ring buffer, and aggregate anchor counters. |
+| **Telemetry & Replay** | `GET /health`, `GET /ready`, `GET /admin/info`, `GET / DELETE /admin/traffic`, `POST /admin/traffic/{request_id}/replay`, `GET /admin/overview` | Readiness probe, Soroban vault/SEP metadata, 200-request traffic ring buffer, safe in-process request replay, and aggregate anchor counters. |
+
+### Traffic Request Replay
+
+The anchor engine exposes `POST /admin/traffic/{request_id}/replay` to re-run any request captured in the 200-entry traffic ring buffer (matched by `X-Request-ID` or traffic entry `id`; returns `404` if missing or evicted):
+
+- **In-Process Execution & Chaos Integration:** Replays the captured HTTP method, path, query string, safe headers, and body (up to 64 KiB) internally via `httpx.ASGITransport` with `follow_redirects=False` and a fresh UUID `X-Request-ID`. Replayed requests flow through the full middleware stack—including active **Chaos** rules (latency, HTTP status faults, or `corrupt_json`)—and appear as new entries in the traffic stream.
+- **Safety Guardrails:** Rejects external/absolute URLs (any scheme/host, protocol-relative `//`, backslashes, or control characters), blocks recursive replay of `/admin/traffic/*/replay` (including normalized and URL-decoded path traversal attempts), limits methods to `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`, and strips hop-by-hop and prior correlation headers (`Host`, `Content-Length`, `Connection`, `Transfer-Encoding`, `X-Request-ID`, `X-SEPBox-Chaos-Injected`).
+- **Response Payload:** Returns `original_request_id`, `original_entry_id`, `replayed_request_id`, `replayed_entry_id`, `method`, `path`, `query`, `status_code`, `duration_ms`, `chaos_injected`, `is_json`, `headers`, and `body`.
+- **Inspector Workbench UI:** Click **Replay** in the Inspector detail pane header to trigger a replay and view the inline **Replay Result** (status code, latency, `CHAOS` badge, and copyable response body). Disabled when offline/in Preview Mode or on recursive replay paths.
 
 ### Soroban `anchor_vault` Smart Contract
 
@@ -182,6 +196,17 @@ stellar contract build
 cd inspector
 npm run typecheck && npm run build
 ```
+
+**Test Coverage Highlights:**
+
+- **Anchor Engine (`engine/tests/`):**
+  - End-to-end SEP lifecycle & chaos recovery (`test_sep_lifecycle.py`): full `SEP-1` -> `SEP-10` -> `SEP-12` -> `SEP-38` -> `SEP-24` deposit and withdrawal flows, cross-account isolation, route-scoped `503` and `corrupt_json` chaos injection/reset recovery, and SEP-10 JWT auth guardrails across protected SEP-12/SEP-24 endpoints.
+  - Traffic capture & replay (`test_inspector.py`, `test_traffic_replay.py`): ring-buffer telemetry, `GET`/`POST` replay with JSON bodies and auth headers, active chaos fault injection and recovery during replay, SSRF/recursive-replay path rejection, and hop-by-hop header stripping.
+  - Protocol unit/integration suites and HMAC-SHA256 webhook signing/replay tests executed against PostgreSQL 16 after `alembic upgrade head`.
+- **Soroban `anchor_vault` (`contracts/anchor_vault/src/test.rs`):**
+  - Accounting, safety, and authorization unit tests covering initialization/reinitialization guards, uninitialized-vault rejection, `tx_id` idempotency (including cross-kind deposit/withdrawal collisions), invalid amount/fee rejection without state mutation, insufficient-liquidity preservation of totals and `tx_id`, multi-step accounting invariants across funding/deposits/withdrawals/fee sweeps, emergency pause/unpause semantics, and strict role-based auth enforcement (admin-only pause, fee sweep, and operator rotation; active-operator-only deposit settlement revoking previous operators).
+- **Inspector Workbench (`inspector/`):**
+  - Strict TypeScript typechecking (`npm run typecheck`) and Next.js production build verification (`npm run build`).
 
 - Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for local setup, commit conventions, and PR guidelines.
 - Review [`inspector/DESIGN.md`](inspector/DESIGN.md) before modifying the Next.js workbench UI.

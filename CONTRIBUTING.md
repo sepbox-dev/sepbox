@@ -6,7 +6,7 @@ SEPBox is a three-package monorepo (`engine/`, `contracts/`, and `inspector/`, p
 
 - **Full Stack:** Docker Desktop with Docker Compose v2
 - **Inspector UI (zero-Docker option):** Node.js `24+`
-- **Soroban Contracts (optional):** Rust stable (`wasm32v1-none` target) and `stellar-cli` (`v25.2.0+`)
+- **Soroban Contracts (optional):** Rust stable (`wasm32v1-none` target) and `stellar-cli` (`v30.0.1` in CI)
 
 ## Local Setup
 
@@ -22,7 +22,7 @@ docker compose up -d --build
 - **Anchor Engine:** `http://localhost:8000` (`/ready`, `/admin/info`, `/docs`)
 - **Inspector Workbench:** `http://localhost:3000`
 
-### Inspector Sandbox Mode (No Docker)
+### Inspector Preview Mode (No Docker)
 
 ```bash
 cd inspector
@@ -30,17 +30,17 @@ npm install
 npm run dev
 ```
 
-When `http://localhost:8000` is unreachable, the Inspector automatically runs in **Browser Sandbox Mode** with seeded SEP lifecycle traffic, Chaos fault controls, and HMAC-SHA256 Webhook replay.
+When `http://localhost:8000` is unreachable, the Inspector shows the **`ENGINE OFFLINE`** quickstart banner with a **`Load Sample SEP Traffic (Preview Mode)`** toggle to inspect seeded SEP-10/SEP-24/SEP-38 traffic and webhook data. Live-only actions (**Probe**, traffic **Replay**, **Chaos** mutations, and **Webhook** mutations/replay) stay disabled until connected to a local engine.
 
 ## Running Tests
 
 Verify all relevant packages before opening a pull request:
 
 ```bash
-# 1. Python Anchor Engine (inside Docker Compose)
+# 1. Python Anchor Engine (inside Docker Compose — covers SEP E2E lifecycle, chaos recovery, traffic replay, and webhooks)
 docker compose exec engine pytest -v
 
-# 2. Soroban Smart Contract
+# 2. Soroban Smart Contract (anchor_vault accounting, idempotency, pause, and role-auth unit tests + WASM build)
 cd contracts
 cargo test --verbose
 stellar contract build
