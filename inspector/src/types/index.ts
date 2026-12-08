@@ -80,6 +80,22 @@ export interface TrafficLogResponse {
   capacity: number;
 }
 
+export interface TrafficReplayResponse {
+  original_request_id: string;
+  original_entry_id: string;
+  replayed_request_id: string;
+  replayed_entry_id: string | null;
+  method: string;
+  path: string;
+  query: string;
+  status_code: number;
+  duration_ms: number;
+  chaos_injected: boolean;
+  is_json: boolean;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
 export interface WebhookSubscription {
   id: string;
   url: string;

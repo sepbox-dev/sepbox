@@ -1,10 +1,30 @@
 "use client";
 
-import { Fragment, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import { Check, Copy, Play, RefreshCw, Terminal, X } from "lucide-react";
-import { AnchorInfo, ProbeResult, TrafficEvent } from "../types";
-import { generateCurl, getEngineUrl } from "../lib/api";
+import * as Tooltip from "@radix-ui/react-tooltip";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Play,
+  RefreshCw,
+  RotateCw,
+  Terminal,
+  X,
+} from "lucide-react";
+import {
+  AnchorInfo,
+  ProbeResult,
+  TrafficEvent,
+  TrafficReplayResponse,
+} from "../types";
+import {
+  generateCurl,
+  getEngineUrl,
+  isReplayTrafficPath,
+  replayTrafficRequest,
+} from "../lib/api";
 import { formatTimestampMs, getStatusColorClass } from "../lib/format";
 import { isTextInputEvent } from "../lib/keyboard";
 import { extractStellarArtifacts } from "../lib/stellar";
@@ -17,6 +37,7 @@ interface InspectorPaneProps {
   anchor: AnchorInfo | null;
   onClose: () => void;
   onFireProbe: (path: string) => void;
+  onReplaySuccess?: (result: TrafficReplayResponse) => void | Promise<void>;
   isSandbox?: boolean;
 }
 
@@ -147,6 +168,7 @@ export default function InspectorPane({
   anchor,
   onClose,
   onFireProbe,
+  onReplaySuccess,
   isSandbox = false,
 }: InspectorPaneProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("overview");
@@ -155,6 +177,27 @@ export default function InspectorPane({
   const [copiedBody, setCopiedBody] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedReplayBody, setCopiedReplayBody] = useState(false);
+  const [replayState, setReplayState] = useState<{
+    eventKey: string;
+    loading: boolean;
+    result: TrafficReplayResponse | null;
+    error: string | null;
+  }>({
+    eventKey: "",
+    loading: false,
+    result: null,
+    error: null,
+  });
+  const replayCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (replayCopyTimerRef.current) {
+        clearTimeout(replayCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   const engineUrl = getEngineUrl();
 
@@ -198,6 +241,112 @@ export default function InspectorPane({
   const fullUrl = `${engineUrl}${currentPath}${
     currentQuery ? `?${currentQuery}` : ""
   }`;
+  const currentEventKey = event ? `${event.id}:${event.request_id ?? ""}` : "";
+  const isReplaying =
+    replayState.loading && replayState.eventKey === currentEventKey;
+  const replayResult =
+    replayState.eventKey === currentEventKey ? replayState.result : null;
+  const replayError =
+    replayState.eventKey === currentEventKey ? replayState.error : null;
+  const isRecursiveReplay = isReplayTrafficPath(currentPath);
+  const replayTargetId = event
+    ? event.request_id || (!event.id.startsWith("probe-") ? event.id : "")
+    : "";
+  const hasReplayTarget = Boolean(replayTargetId);
+  const replayDisabled = isReplaying || isRecursiveReplay || !hasReplayTarget;
+  const replayTooltip = isRecursiveReplay
+    ? "Cannot replay a /admin/traffic/.../replay call"
+    : !hasReplayTarget
+    ? "No captured traffic ID available to replay"
+    : "Replay captured request via engine";
+
+  const formattedReplayBody = useMemo(() => {
+    if (!replayResult) {
+      return { text: "", isValidJson: false, parsedValue: null as unknown };
+    }
+    if (replayResult.is_json) {
+      const serialized = JSON.stringify(replayResult.body, null, 2) ?? "null";
+      return {
+        text: serialized,
+        isValidJson: true,
+        parsedValue: replayResult.body,
+      };
+    }
+    if (typeof replayResult.body === "string") {
+      try {
+        const parsed: unknown = JSON.parse(replayResult.body);
+        return {
+          text: JSON.stringify(parsed, null, 2),
+          isValidJson: true,
+          parsedValue: parsed,
+        };
+      } catch {
+        return {
+          text: replayResult.body,
+          isValidJson: false,
+          parsedValue: null as unknown,
+        };
+      }
+    }
+    if (replayResult.body === null || replayResult.body === undefined) {
+      return { text: "", isValidJson: false, parsedValue: null as unknown };
+    }
+    return {
+      text: JSON.stringify(replayResult.body, null, 2),
+      isValidJson: true,
+      parsedValue: replayResult.body,
+    };
+  }, [replayResult]);
+
+  const handleReplay = async () => {
+    if (!replayTargetId || isRecursiveReplay || isReplaying) return;
+    const targetKey = currentEventKey;
+    setReplayState({
+      eventKey: targetKey,
+      loading: true,
+      result: null,
+      error: null,
+    });
+    try {
+      const result = await replayTrafficRequest(replayTargetId);
+      setReplayState((prev) =>
+        prev.eventKey === targetKey
+          ? { eventKey: targetKey, loading: false, result, error: null }
+          : prev
+      );
+      if (result.replayed_entry_id) {
+        await onReplaySuccess?.(result);
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setReplayState((prev) =>
+        prev.eventKey === targetKey
+          ? { eventKey: targetKey, loading: false, result: null, error: message }
+          : prev
+      );
+    }
+  };
+
+  const handleDismissReplay = () => {
+    setReplayState({
+      eventKey: "",
+      loading: false,
+      result: null,
+      error: null,
+    });
+  };
+
+  const handleCopyReplayBody = () => {
+    if (!formattedReplayBody.text) return;
+    navigator.clipboard.writeText(formattedReplayBody.text);
+    setCopiedReplayBody(true);
+    if (replayCopyTimerRef.current) {
+      clearTimeout(replayCopyTimerRef.current);
+    }
+    replayCopyTimerRef.current = setTimeout(() => {
+      setCopiedReplayBody(false);
+    }, 1800);
+  };
 
   const curlCommand = useMemo(() => {
     if (!event && !probeResult) return "";
@@ -379,47 +528,91 @@ export default function InspectorPane({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-panel text-text-primary font-sans text-xs overflow-hidden">
-      {/* 1. Flush h-10 (40px) Inspector Header */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border-subtle bg-canvas px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="mono-data shrink-0 rounded-[3px] border border-border-subtle bg-elevated px-1.5 py-0.5 text-[10px] font-semibold text-text-primary">
-            {currentMethod}
-          </span>
-          <span
-            className="mono-data truncate text-xs font-medium text-text-primary"
-            title={fullUrl}
-          >
-            {currentPath}
-          </span>
-        </div>
+    <Tooltip.Provider delayDuration={200}>
+      <div className="flex h-full min-h-0 flex-col bg-panel text-text-primary font-sans text-xs overflow-hidden">
+        {/* 1. Flush h-10 (40px) Inspector Header */}
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border-subtle bg-canvas px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="mono-data shrink-0 rounded-[3px] border border-border-subtle bg-elevated px-1.5 py-0.5 text-[10px] font-semibold text-text-primary">
+              {currentMethod}
+            </span>
+            <span
+              className="mono-data truncate text-xs font-medium text-text-primary"
+              title={fullUrl}
+            >
+              {currentPath}
+            </span>
+          </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={triggerCopyCurl}
-            title="Copy request as cURL (Shortcut: C)"
-            className="inline-flex h-6 items-center gap-1 rounded-[4px] border border-border-subtle bg-panel px-2 font-sans text-[11px] font-medium text-text-secondary transition-colors hover:border-border-strong hover:bg-elevated hover:text-text-primary cursor-pointer"
-          >
-            {copiedCurl ? (
-              <Check className="h-3 w-3 text-status-2xx" strokeWidth={1.75} />
-            ) : (
-              <Copy className="h-3 w-3" strokeWidth={1.75} />
-            )}
-            <span>{copiedCurl ? "Copied" : "Copy cURL"}</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Tooltip.Root>
+              <Tooltip.Trigger asChild>
+                <span
+                  className={cn(
+                    "inline-flex",
+                    replayDisabled && !isReplaying && "cursor-not-allowed"
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={handleReplay}
+                    disabled={replayDisabled}
+                    aria-label="Replay captured request"
+                    className={cn(
+                      "inline-flex h-6 items-center gap-1 rounded-[4px] border px-2 font-sans text-[11px] font-medium transition-colors",
+                      replayDisabled
+                        ? "pointer-events-none border-border-subtle bg-panel text-text-muted opacity-50"
+                        : "border-border-subtle bg-elevated text-text-primary hover:border-border-strong hover:bg-panel cursor-pointer"
+                    )}
+                  >
+                    <RotateCw
+                      className={cn(
+                        "h-3 w-3 text-accent",
+                        isReplaying && "animate-spin"
+                      )}
+                      strokeWidth={1.75}
+                    />
+                    <span>{isReplaying ? "Replaying..." : "Replay"}</span>
+                  </button>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Content
+                  side="bottom"
+                  align="end"
+                  sideOffset={6}
+                  className="z-[60] max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+                >
+                  {replayTooltip}
+                </Tooltip.Content>
+              </Tooltip.Portal>
+            </Tooltip.Root>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Deselect request"
-            title="Deselect request (Esc)"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-[4px] border border-transparent text-text-secondary transition-colors hover:border-border-subtle hover:bg-elevated hover:text-text-primary cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
+            <button
+              type="button"
+              onClick={triggerCopyCurl}
+              title="Copy request as cURL (Shortcut: C)"
+              className="inline-flex h-6 items-center gap-1 rounded-[4px] border border-border-subtle bg-panel px-2 font-sans text-[11px] font-medium text-text-secondary transition-colors hover:border-border-strong hover:bg-elevated hover:text-text-primary cursor-pointer"
+            >
+              {copiedCurl ? (
+                <Check className="h-3 w-3 text-status-2xx" strokeWidth={1.75} />
+              ) : (
+                <Copy className="h-3 w-3" strokeWidth={1.75} />
+              )}
+              <span>{copiedCurl ? "Copied" : "Copy cURL"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Deselect request"
+              title="Deselect request (Esc)"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-[4px] border border-transparent text-text-secondary transition-colors hover:border-border-subtle hover:bg-elevated hover:text-text-primary cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
         </div>
-      </div>
 
       {/* 2. Request Summary Telemetry Strip (Status, Latency, X-Request-ID, Chaos) */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border-subtle bg-panel px-3 py-2.5 font-mono text-[11px]">
@@ -468,6 +661,106 @@ export default function InspectorPane({
 
       {/* 2.5. Stellar Artifacts (SEP-10 JWT Quick-Decode & Entity Deep-Links) */}
       <StellarArtifactsStrip artifacts={stellarArtifacts} />
+
+      {/* 2.75. Inline Replay Error Alert / Result Preview */}
+      {replayError && (
+        <div
+          role="alert"
+          className="shrink-0 border-b border-border-subtle bg-[#0B0B0E] px-3 py-2"
+        >
+          <div className="flex items-start justify-between gap-2 rounded-[4px] border border-status-5xx/40 bg-status-5xx/[0.06] px-2.5 py-2">
+            <div className="flex min-w-0 items-start gap-2">
+              <AlertTriangle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-5xx"
+                strokeWidth={1.75}
+              />
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-sans text-[11px] font-semibold text-status-5xx">
+                  Replay Failed
+                </p>
+                <p className="break-words font-mono text-[11px] leading-snug text-text-primary">
+                  {replayError}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleDismissReplay}
+              aria-label="Dismiss replay error"
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-text-muted transition-colors hover:bg-elevated hover:text-text-primary cursor-pointer"
+            >
+              <X className="h-3 w-3" strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {replayResult && (
+        <div className="shrink-0 border-b border-border-subtle bg-[#0B0B0E] px-3 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+              <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                Replay Result
+              </span>
+              <span
+                className={cn(
+                  "rounded-[3px] border border-border-subtle bg-canvas px-1.5 py-0.5 font-semibold",
+                  getStatusColorClass(replayResult.status_code)
+                )}
+              >
+                {replayResult.status_code}
+              </span>
+              <span className="text-text-secondary">
+                {replayResult.duration_ms.toFixed(1)} ms
+              </span>
+              {replayResult.chaos_injected && (
+                <span className="rounded-[3px] border border-chaos-armed/40 bg-chaos-armed/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-chaos-armed">
+                  CHAOS
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {formattedReplayBody.text && (
+                <button
+                  type="button"
+                  onClick={handleCopyReplayBody}
+                  aria-label="Copy replay response body"
+                  className="inline-flex h-5 items-center gap-1 rounded-[3px] border border-border-subtle bg-panel px-1.5 font-sans text-[10px] text-text-secondary transition-colors hover:border-border-strong hover:bg-elevated hover:text-text-primary cursor-pointer"
+                >
+                  {copiedReplayBody ? (
+                    <Check
+                      className="h-2.5 w-2.5 text-status-2xx"
+                      strokeWidth={1.75}
+                    />
+                  ) : (
+                    <Copy className="h-2.5 w-2.5" strokeWidth={1.75} />
+                  )}
+                  <span>{copiedReplayBody ? "Copied" : "Copy"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleDismissReplay}
+                aria-label="Dismiss replay result"
+                className="inline-flex h-5 w-5 items-center justify-center rounded-[3px] text-text-muted transition-colors hover:bg-elevated hover:text-text-primary cursor-pointer"
+              >
+                <X className="h-3 w-3" strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+
+          <pre className="max-h-40 overflow-auto rounded-[4px] border border-border-subtle bg-canvas p-2.5 font-mono text-[11px] leading-relaxed text-text-primary select-text">
+            {formattedReplayBody.isValidJson ? (
+              <code>{renderJsonValue(formattedReplayBody.parsedValue, 0)}</code>
+            ) : formattedReplayBody.text ? (
+              <code>{formattedReplayBody.text}</code>
+            ) : (
+              <code className="text-text-muted">(empty response body)</code>
+            )}
+          </pre>
+        </div>
+      )}
 
       {/* 3. Unified Underline Tab Bar (matching left Chaos | Webhooks bar) */}
       <Tabs.Root
@@ -684,5 +977,6 @@ export default function InspectorPane({
         )}
       </div>
     </div>
+    </Tooltip.Provider>
   );
 }

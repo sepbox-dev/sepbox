@@ -10,6 +10,7 @@ import {
   ChaosSnapshot,
   ProbeResult,
   TrafficEvent,
+  TrafficReplayResponse,
 } from "../types";
 import {
   clearTraffic,
@@ -247,6 +248,15 @@ export default function Workbench() {
     }
   };
 
+  const handleReplaySuccess = useCallback(
+    async (result: TrafficReplayResponse) => {
+      if (result.replayed_entry_id) {
+        await Promise.all([loadTraffic(), loadOverview()]);
+      }
+    },
+    [loadTraffic, loadOverview]
+  );
+
   const reqCount = overview?.counts?.buffered_requests ?? events.length;
   const error5xxCount = events.filter((evt) => evt.status_code >= 500).length;
 
@@ -337,6 +347,7 @@ export default function Workbench() {
             anchor={overview?.anchor ?? null}
             onClose={() => setSelectedEvent(null)}
             onFireProbe={handleFireProbe}
+            onReplaySuccess={handleReplaySuccess}
             isSandbox={isSandbox}
           />
         </section>
@@ -355,6 +366,7 @@ export default function Workbench() {
         probeResult={currentProbeResult}
         anchor={overview?.anchor ?? null}
         onFireProbe={handleFireProbe}
+        onReplaySuccess={handleReplaySuccess}
         isSandbox={isSandbox}
       />
 

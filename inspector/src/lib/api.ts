@@ -6,6 +6,7 @@ import {
   HealthResponse,
   ProbeResult,
   TrafficLogResponse,
+  TrafficReplayResponse,
   WebhookDelivery,
   WebhookSubscription,
 } from "../types";
@@ -259,6 +260,76 @@ export async function clearTraffic(): Promise<{ status: string; count: number }>
     { method: "DELETE" },
     clearSandboxTraffic
   );
+}
+
+const RECURSIVE_REPLAY_RE = /^\/admin\/traffic(?:\/[^/]+)*\/replay\/?$/;
+
+export function isReplayTrafficPath(path: string): boolean {
+  const collapsed = path.trim().replace(/\/+/g, "/");
+  let decoded = collapsed;
+  try {
+    decoded = decodeURIComponent(collapsed).replace(/\/+/g, "/");
+  } catch {
+    // ignore malformed URI sequences
+  }
+  return (
+    RECURSIVE_REPLAY_RE.test(collapsed) || RECURSIVE_REPLAY_RE.test(decoded)
+  );
+}
+
+export async function replayTrafficRequest(
+  requestId: string
+): Promise<TrafficReplayResponse> {
+  const trimmedId = requestId.trim();
+  if (!trimmedId) {
+    throw new Error("Missing request ID for traffic replay.");
+  }
+
+  const baseUrl = getEngineUrl();
+  const url = `${baseUrl}/admin/traffic/${encodeURIComponent(trimmedId)}/replay`;
+
+  try {
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      },
+      12000
+    );
+
+    setEngineMode("live");
+
+    if (!res.ok) {
+      let errorDetail = `HTTP ${res.status} ${res.statusText}`;
+      try {
+        const errJson: unknown = await res.json();
+        if (errJson && typeof errJson === "object") {
+          const record = errJson as Record<string, unknown>;
+          if ("error" in record && record.error !== undefined) {
+            errorDetail = String(record.error);
+          } else if ("detail" in record && record.detail !== undefined) {
+            errorDetail = String(record.detail);
+          }
+        }
+      } catch {
+        // ignore parse errors on non-JSON error payloads
+      }
+      throw new Error(errorDetail);
+    }
+
+    return (await res.json()) as TrafficReplayResponse;
+  } catch (err: unknown) {
+    if (isNetworkFailure(err)) {
+      const isTimeout = err instanceof Error && err.name === "AbortError";
+      throw new Error(
+        isTimeout
+          ? `Replay timed out waiting for engine at ${baseUrl}.`
+          : `Engine unreachable at ${baseUrl}. Verify the SEPBox engine is running.`
+      );
+    }
+    throw err;
+  }
 }
 
 export async function fetchWebhooks(): Promise<{

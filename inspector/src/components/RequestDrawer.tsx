@@ -1,7 +1,12 @@
 "use client";
 
 import * as Dialog from "@radix-ui/react-dialog";
-import { AnchorInfo, ProbeResult, TrafficEvent } from "../types";
+import {
+  AnchorInfo,
+  ProbeResult,
+  TrafficEvent,
+  TrafficReplayResponse,
+} from "../types";
 import InspectorPane from "./InspectorPane";
 
 interface RequestDrawerProps {
@@ -11,6 +16,7 @@ interface RequestDrawerProps {
   probeResult: ProbeResult | null;
   anchor: AnchorInfo | null;
   onFireProbe: (path: string) => void;
+  onReplaySuccess?: (result: TrafficReplayResponse) => void | Promise<void>;
   isSandbox?: boolean;
 }
 
@@ -21,6 +27,7 @@ export default function RequestDrawer({
   probeResult,
   anchor,
   onFireProbe,
+  onReplaySuccess,
   isSandbox = false,
 }: RequestDrawerProps) {
   return (
@@ -40,6 +47,7 @@ export default function RequestDrawer({
             anchor={anchor}
             onClose={() => onOpenChange(false)}
             onFireProbe={onFireProbe}
+            onReplaySuccess={onReplaySuccess}
             isSandbox={isSandbox}
           />
         </Dialog.Content>
