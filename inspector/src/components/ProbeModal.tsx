@@ -33,6 +33,7 @@ export default function ProbeModal({
   const [path, setPath] = useState("/.well-known/stellar.toml");
   const [running, setRunning] = useState(false);
   const [localResult, setLocalResult] = useState<ProbeResult | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const isControlled = typeof open === "boolean";
@@ -59,9 +60,12 @@ export default function ProbeModal({
       : `/${targetPath.trim()}`;
     setPath(normalized);
     setRunning(true);
+    setProbeError(null);
     try {
       const res = await onRunProbe(normalized);
       setLocalResult(res);
+    } catch (err: unknown) {
+      setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
     }
@@ -161,6 +165,14 @@ export default function ProbeModal({
                   </button>
                 ))}
               </div>
+              {probeError && (
+                <p
+                  role="alert"
+                  className="rounded-[4px] border border-status-5xx/40 bg-status-5xx/[0.06] px-2.5 py-1.5 font-mono text-[11px] text-status-5xx"
+                >
+                  {probeError}
+                </p>
+              )}
             </div>
           )}
 

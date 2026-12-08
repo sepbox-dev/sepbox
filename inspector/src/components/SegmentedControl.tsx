@@ -9,6 +9,7 @@ interface SegmentedControlProps<T extends string | number> {
   onChange: (val: T) => void;
   size?: "sm" | "xs";
   fullWidth?: boolean;
+  disabled?: boolean;
   className?: string;
   ariaLabel?: string;
 }
@@ -19,6 +20,7 @@ export default function SegmentedControl<T extends string | number>({
   onChange,
   size = "xs",
   fullWidth = false,
+  disabled = false,
   className,
   ariaLabel = "Segmented control",
 }: SegmentedControlProps<T>) {
@@ -45,9 +47,11 @@ export default function SegmentedControl<T extends string | number>({
           <TabsPrimitive.Trigger
             key={String(opt.value)}
             value={String(opt.value)}
+            disabled={disabled}
             className={cn(
               "inline-flex h-6 min-w-0 items-center justify-center whitespace-nowrap rounded-[3px] border border-transparent font-mono transition-colors cursor-pointer",
               "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong",
+              "disabled:opacity-50 disabled:cursor-not-allowed",
               "text-text-secondary hover:text-text-primary hover:bg-elevated/60",
               "data-[state=active]:bg-elevated data-[state=active]:border-border-strong data-[state=active]:text-text-primary data-[state=active]:font-semibold",
               fullWidth

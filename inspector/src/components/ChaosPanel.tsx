@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import { Download, Upload, Zap } from "lucide-react";
 import { ChaosConfigUpdate, ChaosSnapshot } from "../types";
 import {
@@ -18,6 +19,8 @@ import Slider from "./Slider";
 interface ChaosPanelProps {
   initialChaos: ChaosSnapshot | null;
   onChaosUpdated: (newChaos: ChaosSnapshot) => void;
+  isOffline?: boolean;
+  isPreviewMode?: boolean;
 }
 
 const PREFIX_OPTIONS = [
@@ -39,7 +42,11 @@ const STATUS_OPTIONS = [
 export default function ChaosPanel({
   initialChaos,
   onChaosUpdated,
+  isOffline = false,
+  isPreviewMode = false,
 }: ChaosPanelProps) {
+  const liveDisabled = isOffline || isPreviewMode;
+  const disabledTooltip = "Local SEPBox engine required for live Chaos mutations.";
   const [enabled, setEnabled] = useState(false);
   const [targetPrefix, setTargetPrefix] = useState("/sep");
   const [errorStatus, setErrorStatus] = useState(503);
@@ -82,6 +89,7 @@ export default function ChaosPanel({
   const isArmed = Boolean(initialChaos?.enabled);
 
   const handleApply = async (override?: Partial<ChaosConfigUpdate>) => {
+    if (liveDisabled) return;
     setApplying(true);
     setFeedback(null);
     try {
@@ -108,6 +116,7 @@ export default function ChaosPanel({
   };
 
   const handleReset = async () => {
+    if (liveDisabled) return;
     setResetting(true);
     setFeedback(null);
     try {
@@ -231,44 +240,129 @@ export default function ChaosPanel({
     }
   };
 
-  return (
-    <div className="flex flex-1 flex-col bg-panel text-text-primary font-sans text-xs divide-y divide-border-subtle">
-      {/* 1. Master Fault Toggle */}
-      <div
+  const presetsGrid = (
+    <div className="grid grid-cols-3 gap-1.5">
+      <button
+        type="button"
+        onClick={() => applyPreset("slow_anchor")}
+        disabled={liveDisabled}
+        className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+      >
+        <Zap
+          className="h-3 w-3 shrink-0 text-text-muted"
+          strokeWidth={1.75}
+        />
+        <span className="truncate">Slow 1.2s</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => applyPreset("sep24_outage")}
+        disabled={liveDisabled}
+        className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+      >
+        <Zap
+          className="h-3 w-3 shrink-0 text-text-muted"
+          strokeWidth={1.75}
+        />
+        <span className="truncate">503 Outage</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => applyPreset("corrupt_sep38")}
+        disabled={liveDisabled}
+        className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+      >
+        <Zap
+          className="h-3 w-3 shrink-0 text-text-muted"
+          strokeWidth={1.75}
+        />
+        <span className="truncate">Corrupt JSON</span>
+      </button>
+    </div>
+  );
+
+  const applyResetRow = (
+    <div className="flex items-center gap-2">
+      <button
+        type="button"
+        onClick={() => handleApply()}
+        disabled={applying || liveDisabled}
         className={cn(
-          "px-3.5 py-3 transition-colors",
-          isArmed && "border-l-2 border-l-chaos-armed bg-chaos-armed/[0.04]"
+          "h-7 flex-1 rounded-[4px] border px-3 font-sans text-xs transition-colors disabled:opacity-40 disabled:pointer-events-none cursor-pointer",
+          isDirty
+            ? "border-chaos-armed bg-chaos-armed text-[#09090B] font-semibold hover:bg-chaos-armed/90"
+            : isArmed
+            ? "border-chaos-armed/50 bg-chaos-armed/15 text-chaos-armed font-medium hover:bg-chaos-armed/25"
+            : "border-[#F2F2EE] bg-[#F2F2EE] text-[#09090B] font-semibold hover:bg-white"
         )}
       >
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="font-sans text-xs font-semibold text-text-primary">
-                Fault Injection
-              </span>
-              <span
-                className={cn(
-                  "rounded-[3px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider",
-                  isArmed
-                    ? "border-chaos-armed/40 bg-chaos-armed/10 text-chaos-armed"
-                    : "border-border-subtle bg-canvas text-text-muted"
-                )}
-              >
-                {isArmed ? "ARMED" : "IDLE"}
-              </span>
-            </div>
-            <p className="mt-0.5 font-sans text-[11px] text-text-secondary">
-              Inject latency, HTTP outages & truncated JSON
-            </p>
+        {applying
+          ? "Applying..."
+          : isDirty
+          ? "Apply Rules *"
+          : "Apply Rules"}
+      </button>
+      <button
+        type="button"
+        onClick={handleReset}
+        disabled={resetting || liveDisabled}
+        className="h-7 rounded-[4px] border border-border-subtle bg-canvas px-3 font-sans text-xs text-text-secondary transition-colors hover:border-border-strong hover:bg-elevated hover:text-text-primary disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+      >
+        {resetting ? "Resetting..." : "Reset"}
+      </button>
+    </div>
+  );
+
+  return (
+    <Tooltip.Provider delayDuration={200}>
+      <div className="flex flex-1 flex-col bg-panel text-text-primary font-sans text-xs divide-y divide-border-subtle">
+        {liveDisabled && (
+          <div className="bg-status-4xx/[0.06] px-3.5 py-2 font-sans text-[11px] text-status-4xx">
+            {isPreviewMode
+              ? "Preview Data (Engine Offline) — live Chaos mutations disabled."
+              : "Engine offline — connect a local engine to mutate Chaos rules."}
           </div>
-          <Switch
-            checked={enabled}
-            onChange={(val) => setEnabled(val)}
-            armedColor={isArmed || enabled}
-            label="Toggle Fault Injection"
-          />
+        )}
+
+        {/* 1. Master Fault Toggle */}
+        <div
+          className={cn(
+            "px-3.5 py-3 transition-colors",
+            isArmed && "border-l-2 border-l-chaos-armed bg-chaos-armed/[0.04]"
+          )}
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="font-sans text-xs font-semibold text-text-primary">
+                  Fault Injection
+                </span>
+                <span
+                  className={cn(
+                    "rounded-[3px] border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider",
+                    isArmed
+                      ? "border-chaos-armed/40 bg-chaos-armed/10 text-chaos-armed"
+                      : "border-border-subtle bg-canvas text-text-muted"
+                  )}
+                >
+                  {isArmed ? "ARMED" : "IDLE"}
+                </span>
+              </div>
+              <p className="mt-0.5 font-sans text-[11px] text-text-secondary">
+                Inject latency, HTTP outages & truncated JSON
+              </p>
+            </div>
+            <Switch
+              checked={enabled}
+              onChange={(val) => setEnabled(val)}
+              armedColor={isArmed || enabled}
+              disabled={liveDisabled}
+              label="Toggle Fault Injection"
+            />
+          </div>
         </div>
-      </div>
 
       {/* 1b. Profile import / export */}
       <div className="px-3.5 py-3 space-y-2">
@@ -293,7 +387,9 @@ export default function ChaosPanel({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
+            disabled={liveDisabled}
+            title={liveDisabled ? disabledTooltip : "Import chaos profile JSON"}
+            className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           >
             <Upload
               className="h-3 w-3 shrink-0 text-text-muted"
@@ -333,43 +429,24 @@ export default function ChaosPanel({
         <span className="block font-sans text-[10px] font-medium uppercase tracking-wider text-text-muted">
           Presets
         </span>
-        <div className="grid grid-cols-3 gap-1.5">
-          <button
-            type="button"
-            onClick={() => applyPreset("slow_anchor")}
-            className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
-          >
-            <Zap
-              className="h-3 w-3 shrink-0 text-text-muted"
-              strokeWidth={1.75}
-            />
-            <span className="truncate">Slow 1.2s</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => applyPreset("sep24_outage")}
-            className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
-          >
-            <Zap
-              className="h-3 w-3 shrink-0 text-text-muted"
-              strokeWidth={1.75}
-            />
-            <span className="truncate">503 Outage</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => applyPreset("corrupt_sep38")}
-            className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
-          >
-            <Zap
-              className="h-3 w-3 shrink-0 text-text-muted"
-              strokeWidth={1.75}
-            />
-            <span className="truncate">Corrupt JSON</span>
-          </button>
-        </div>
+        {liveDisabled ? (
+          <Tooltip.Root>
+            <Tooltip.Trigger asChild>
+              <div className="cursor-not-allowed">{presetsGrid}</div>
+            </Tooltip.Trigger>
+            <Tooltip.Portal>
+              <Tooltip.Content
+                side="top"
+                sideOffset={6}
+                className="z-50 max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+              >
+                {disabledTooltip}
+              </Tooltip.Content>
+            </Tooltip.Portal>
+          </Tooltip.Root>
+        ) : (
+          presetsGrid
+        )}
       </div>
 
       {/* 3. Target Route Prefix & HTTP Status */}
@@ -392,6 +469,7 @@ export default function ChaosPanel({
             value={targetPrefix}
             onChange={(val) => setTargetPrefix(String(val))}
             fullWidth
+            disabled={liveDisabled}
             ariaLabel="Chaos target route prefix"
           />
         </div>
@@ -415,6 +493,7 @@ export default function ChaosPanel({
             value={errorStatus}
             onChange={(val) => setErrorStatus(Number(val))}
             fullWidth
+            disabled={liveDisabled}
             ariaLabel="Injected HTTP status code"
           />
         </div>
@@ -438,6 +517,7 @@ export default function ChaosPanel({
             value={latencyMs}
             onChange={(val) => setLatencyMs(val)}
             armedColor={isArmed}
+            disabled={liveDisabled}
             ariaLabel="Artificial latency in milliseconds"
           />
         </div>
@@ -466,6 +546,7 @@ export default function ChaosPanel({
             value={errorRate}
             onChange={(val) => setErrorRate(val)}
             armedColor={isArmed}
+            disabled={liveDisabled}
             ariaLabel="Failure rate percentage"
           />
         </div>
@@ -490,6 +571,7 @@ export default function ChaosPanel({
           checked={corruptJson}
           onChange={(val) => setCorruptJson(val)}
           armedColor={isArmed || corruptJson}
+          disabled={liveDisabled}
           label="Toggle Corrupt JSON"
         />
       </div>
@@ -504,7 +586,8 @@ export default function ChaosPanel({
             type="text"
             value={errorMessage}
             onChange={(e) => setErrorMessage(e.target.value)}
-            className="h-7 w-full rounded-[4px] border border-border-subtle bg-canvas px-2.5 font-mono text-[11px] text-text-primary focus:border-border-strong focus:outline-none transition-colors"
+            disabled={liveDisabled}
+            className="h-7 w-full rounded-[4px] border border-border-subtle bg-canvas px-2.5 font-mono text-[11px] text-text-primary focus:border-border-strong focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           />
         </div>
 
@@ -519,36 +602,26 @@ export default function ChaosPanel({
           </div>
         )}
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => handleApply()}
-            disabled={applying}
-            className={cn(
-              "h-7 flex-1 rounded-[4px] border px-3 font-sans text-xs transition-colors disabled:opacity-50 cursor-pointer",
-              isDirty
-                ? "border-chaos-armed bg-chaos-armed text-[#09090B] font-semibold hover:bg-chaos-armed/90"
-                : isArmed
-                ? "border-chaos-armed/50 bg-chaos-armed/15 text-chaos-armed font-medium hover:bg-chaos-armed/25"
-                : "border-[#F2F2EE] bg-[#F2F2EE] text-[#09090B] font-semibold hover:bg-white"
-            )}
-          >
-            {applying
-              ? "Applying..."
-              : isDirty
-              ? "Apply Rules *"
-              : "Apply Rules"}
-          </button>
-          <button
-            type="button"
-            onClick={handleReset}
-            disabled={resetting}
-            className="h-7 rounded-[4px] border border-border-subtle bg-canvas px-3 font-sans text-xs text-text-secondary transition-colors hover:border-border-strong hover:bg-elevated hover:text-text-primary disabled:opacity-50 cursor-pointer"
-          >
-            {resetting ? "Resetting..." : "Reset"}
-          </button>
-        </div>
+        {liveDisabled ? (
+          <Tooltip.Root>
+            <Tooltip.Trigger asChild>
+              <div className="cursor-not-allowed">{applyResetRow}</div>
+            </Tooltip.Trigger>
+            <Tooltip.Portal>
+              <Tooltip.Content
+                side="top"
+                sideOffset={6}
+                className="z-50 max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+              >
+                {disabledTooltip}
+              </Tooltip.Content>
+            </Tooltip.Portal>
+          </Tooltip.Root>
+        ) : (
+          applyResetRow
+        )}
       </div>
     </div>
+    </Tooltip.Provider>
   );
 }

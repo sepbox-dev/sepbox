@@ -21,12 +21,19 @@ import {
   getEngineMode,
   getEngineUrl,
   probeEndpoint,
+  probeEngineReachability,
   retryLiveConnection,
   subscribeEngineMode,
 } from "../lib/api";
-import { getSandboxProbeForEvent } from "../lib/sandbox";
+import {
+  getSandboxAdminInfo,
+  getSandboxOverview,
+  getSandboxProbeForEvent,
+  getSandboxTraffic,
+} from "../lib/sandbox";
 import { isTextInputEvent } from "../lib/keyboard";
 import Header from "./Header";
+import EngineOfflineBanner from "./EngineOfflineBanner";
 import ChaosPanel from "./ChaosPanel";
 import WebhooksPanel from "./WebhooksPanel";
 import TrafficPanel from "./TrafficPanel";
@@ -40,6 +47,9 @@ function probeCacheKey(method: string, path: string): string {
 
 export default function Workbench() {
   const [engineMode, setEngineMode] = useState<EngineMode>(() => getEngineMode());
+  const [previewMode, setPreviewMode] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [adminInfo, setAdminInfo] = useState<AdminInfo | null>(null);
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [activeTab, setActiveTab] = useState<"chaos" | "webhooks">("chaos");
@@ -60,6 +70,14 @@ export default function Workbench() {
   useEffect(() => {
     return subscribeEngineMode((mode) => {
       setEngineMode(mode);
+      if (mode === "live") {
+        setPreviewMode(false);
+        setBannerDismissed(false);
+        setSelectedEvent((prev) =>
+          prev && prev.id.startsWith("sbx-") ? null : prev
+        );
+        setProbeCache({});
+      }
     });
   }, []);
 
@@ -68,7 +86,7 @@ export default function Workbench() {
       const info = await fetchAdminInfo();
       setAdminInfo(info);
     } catch {
-      // handled via sandbox fallback in api.ts
+      // offline transition handled via subscribeEngineMode
     }
   }, []);
 
@@ -77,7 +95,7 @@ export default function Workbench() {
       const data = await fetchOverview();
       setOverview(data);
     } catch {
-      // handled via sandbox fallback in api.ts
+      // offline transition handled via subscribeEngineMode
     }
   }, []);
 
@@ -86,27 +104,63 @@ export default function Workbench() {
       const data = await fetchTraffic("", 50);
       setEvents(data.events || []);
     } catch {
-      // handled via sandbox fallback in api.ts
+      // offline transition handled via subscribeEngineMode
     }
   }, []);
 
   useEffect(() => {
-    loadInfo();
-    loadOverview();
-    loadTraffic();
+    if (engineMode === "connecting") {
+      void Promise.all([loadInfo(), loadOverview(), loadTraffic()]);
+      return;
+    }
 
+    if (engineMode === "live") {
+      void Promise.all([loadInfo(), loadOverview(), loadTraffic()]);
+      if (!autoRefresh) return;
+      const interval = setInterval(() => {
+        void loadOverview();
+        void loadTraffic();
+      }, 2500);
+      return () => clearInterval(interval);
+    }
+
+    // engineMode === "offline": periodically probe so Preview Mode auto-exits when engine starts
     if (!autoRefresh) return;
     const interval = setInterval(() => {
-      loadOverview();
-      loadTraffic();
-    }, 2500);
+      void probeEngineReachability();
+    }, 3000);
     return () => clearInterval(interval);
-  }, [loadInfo, loadOverview, loadTraffic, autoRefresh]);
+  }, [engineMode, autoRefresh, loadInfo, loadOverview, loadTraffic]);
 
-  const handleRetryConnection = async () => {
-    await retryLiveConnection();
-    await Promise.all([loadInfo(), loadOverview(), loadTraffic()]);
-  };
+  const handleRetryConnection = useCallback(async () => {
+    setBannerDismissed(false);
+    setRetryingConnection(true);
+    try {
+      const nextMode = await retryLiveConnection();
+      if (nextMode === "live") {
+        await Promise.all([loadInfo(), loadOverview(), loadTraffic()]);
+      }
+    } finally {
+      setRetryingConnection(false);
+    }
+  }, [loadInfo, loadOverview, loadTraffic]);
+
+  const handleEnterPreviewMode = useCallback(() => {
+    setPreviewMode(true);
+    setAdminInfo(getSandboxAdminInfo());
+    setOverview(getSandboxOverview());
+    setEvents(getSandboxTraffic("", 50).events);
+  }, []);
+
+  const handleExitPreviewMode = useCallback(() => {
+    setPreviewMode(false);
+    setAdminInfo(null);
+    setOverview(null);
+    setEvents([]);
+    setSelectedEvent(null);
+    setDrawerOpen(false);
+    setProbeCache({});
+  }, []);
 
   // Global keyboard shortcuts (P pause/resume, R refresh, Esc deselect, ? shortcuts)
   useEffect(() => {
@@ -136,16 +190,30 @@ export default function Workbench() {
       }
       if ((e.key === "r" || e.key === "R") && !e.repeat) {
         e.preventDefault();
-        loadOverview();
-        loadTraffic();
+        if (engineMode === "offline") {
+          void handleRetryConnection();
+        } else {
+          void loadOverview();
+          void loadTraffic();
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [probeModalOpen, shortcutsOpen, drawerOpen, loadOverview, loadTraffic]);
+  }, [
+    probeModalOpen,
+    shortcutsOpen,
+    drawerOpen,
+    engineMode,
+    handleRetryConnection,
+    loadOverview,
+    loadTraffic,
+  ]);
 
+  const engineUrl = getEngineUrl();
   const chaosArmed = Boolean(overview?.chaos?.enabled);
-  const isSandbox = engineMode === "sandbox";
+  const isOffline = engineMode === "offline";
+  const isPreviewMode = isOffline && previewMode;
 
   const handleChaosUpdated = (newChaos: ChaosSnapshot) => {
     setOverview((prev) => {
@@ -262,8 +330,8 @@ export default function Workbench() {
 
   const currentProbeResult = selectedEvent
     ? probeCache[probeCacheKey(selectedEvent.method, selectedEvent.path)] ||
-      (isSandbox
-        ? getSandboxProbeForEvent(selectedEvent, getEngineUrl())
+      (isPreviewMode
+        ? getSandboxProbeForEvent(selectedEvent, engineUrl)
         : null)
     : null;
 
@@ -272,6 +340,8 @@ export default function Workbench() {
       {/* 1. Top Telemetry Bar (44px / h-11) */}
       <Header
         mode={engineMode}
+        previewMode={isPreviewMode}
+        engineUrl={engineUrl}
         adminInfo={adminInfo}
         reqCount={reqCount}
         error5xxCount={error5xxCount}
@@ -281,8 +351,21 @@ export default function Workbench() {
         onRetryConnection={handleRetryConnection}
       />
 
+      {/* 1.5. Dismissible Engine Offline / Preview Mode Banner */}
+      {isOffline && !bannerDismissed && (
+        <EngineOfflineBanner
+          engineUrl={engineUrl}
+          previewMode={isPreviewMode}
+          retrying={retryingConnection}
+          onRetry={handleRetryConnection}
+          onEnterPreview={handleEnterPreviewMode}
+          onExitPreview={handleExitPreviewMode}
+          onDismiss={() => setBannerDismissed(true)}
+        />
+      )}
+
       {/* 2. Locked Full-Viewport 3-Pane Workbench */}
-      <main className="flex-1 min-h-0 grid grid-cols-1 lg:h-[calc(100vh-44px)] lg:grid-cols-[320px_minmax(0,1fr)_380px] xl:grid-cols-[340px_minmax(0,1fr)_420px] divide-y lg:divide-y-0 lg:divide-x divide-border-subtle lg:overflow-hidden">
+      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)_380px] xl:grid-cols-[340px_minmax(0,1fr)_420px] divide-y lg:divide-y-0 lg:divide-x divide-border-subtle lg:overflow-hidden">
         {/* Pane 1 — Left Control Bay (Flush h-10 Radix Tabs) */}
         <Tabs.Root
           value={activeTab}
@@ -315,9 +398,15 @@ export default function Workbench() {
               <ChaosPanel
                 initialChaos={overview?.chaos ?? null}
                 onChaosUpdated={handleChaosUpdated}
+                isOffline={isOffline}
+                isPreviewMode={isPreviewMode}
               />
             ) : (
-              <WebhooksPanel onRefreshOverview={loadOverview} />
+              <WebhooksPanel
+                onRefreshOverview={loadOverview}
+                engineMode={engineMode}
+                previewMode={isPreviewMode}
+              />
             )}
           </div>
         </Tabs.Root>
@@ -335,7 +424,11 @@ export default function Workbench() {
             onToggleAutoRefresh={() => setAutoRefresh((prev) => !prev)}
             probingSuite={probingSuite}
             probingPath={probingPath}
-            isSandbox={isSandbox}
+            isOffline={isOffline}
+            isPreviewMode={isPreviewMode}
+            engineUrl={engineUrl}
+            onLoadSampleTraffic={handleEnterPreviewMode}
+            onRetryConnection={handleRetryConnection}
           />
         </section>
 
@@ -348,7 +441,8 @@ export default function Workbench() {
             onClose={() => setSelectedEvent(null)}
             onFireProbe={handleFireProbe}
             onReplaySuccess={handleReplaySuccess}
-            isSandbox={isSandbox}
+            isOffline={isOffline}
+            isPreviewMode={isPreviewMode}
           />
         </section>
       </main>
@@ -367,7 +461,8 @@ export default function Workbench() {
         anchor={overview?.anchor ?? null}
         onFireProbe={handleFireProbe}
         onReplaySuccess={handleReplaySuccess}
-        isSandbox={isSandbox}
+        isOffline={isOffline}
+        isPreviewMode={isPreviewMode}
       />
 
       {/* Endpoint Probe Modal (Radix Dialog) */}

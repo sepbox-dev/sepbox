@@ -10,6 +10,8 @@ import { SepboxCubeMark } from "./Icons";
 
 interface HeaderProps {
   mode: EngineMode;
+  previewMode?: boolean;
+  engineUrl?: string;
   adminInfo: AdminInfo | null;
   reqCount: number;
   error5xxCount: number;
@@ -21,6 +23,8 @@ interface HeaderProps {
 
 export default function Header({
   mode,
+  previewMode = false,
+  engineUrl = "http://localhost:8000",
   adminInfo,
   reqCount,
   error5xxCount,
@@ -30,6 +34,7 @@ export default function Header({
   onRetryConnection,
 }: HeaderProps) {
   const [copiedContract, setCopiedContract] = useState(false);
+  const probeDisabled = mode !== "live";
 
   const contractId = adminInfo?.soroban_vault?.contract_id || "";
   const network = adminInfo?.soroban_vault?.network || "testnet";
@@ -65,7 +70,7 @@ export default function Header({
             </span>
           </div>
 
-          {/* Live / Sandbox Mode Badge */}
+          {/* Live / Preview / Offline Mode Badge */}
           {mode === "live" ? (
             <div className="inline-flex h-5 shrink-0 items-center gap-1.5 rounded-[4px] border border-status-2xx/30 bg-status-2xx/10 px-2">
               <span className="h-1.5 w-1.5 rounded-full bg-status-2xx" />
@@ -73,17 +78,34 @@ export default function Header({
                 LIVE ENGINE
               </span>
             </div>
-          ) : mode === "sandbox" ? (
+          ) : mode === "offline" ? (
             <Tooltip.Root>
               <Tooltip.Trigger asChild>
                 <button
                   type="button"
                   onClick={onRetryConnection}
-                  className="inline-flex h-5 shrink-0 items-center gap-1.5 rounded-[4px] border border-status-4xx/35 bg-elevated px-2 transition-colors hover:border-border-strong cursor-pointer"
+                  className={cn(
+                    "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-[4px] border px-2 transition-colors hover:border-border-strong cursor-pointer",
+                    previewMode
+                      ? "border-status-4xx/40 bg-status-4xx/10"
+                      : "border-status-5xx/40 bg-status-5xx/10"
+                  )}
                 >
-                  <span className="h-1.5 w-1.5 rounded-full bg-status-4xx" />
-                  <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-status-4xx">
-                    SANDBOX
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full",
+                      previewMode ? "bg-status-4xx" : "bg-status-5xx"
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      "font-mono text-[10px] font-semibold uppercase tracking-wider",
+                      previewMode ? "text-status-4xx" : "text-status-5xx"
+                    )}
+                  >
+                    {previewMode
+                      ? "Preview Data (Engine Offline)"
+                      : "ENGINE OFFLINE"}
                   </span>
                 </button>
               </Tooltip.Trigger>
@@ -94,11 +116,27 @@ export default function Header({
                   sideOffset={6}
                   className="z-50 max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
                 >
-                  Browser Sandbox Mode active (mock SEP lifecycle). Run{" "}
-                  <code className="font-mono text-text-primary">
-                    docker compose up
-                  </code>{" "}
-                  for live Postgres engine, then click to reconnect.
+                  {previewMode ? (
+                    <>
+                      Preview Data (Engine Offline):{" "}
+                      <code className="font-mono text-text-primary">
+                        {engineUrl}
+                      </code>{" "}
+                      is unreachable. Click to retry live connection.
+                    </>
+                  ) : (
+                    <>
+                      Engine unreachable at{" "}
+                      <code className="font-mono text-text-primary">
+                        {engineUrl}
+                      </code>
+                      . Run{" "}
+                      <code className="font-mono text-text-primary">
+                        docker compose up --build
+                      </code>{" "}
+                      then click to reconnect.
+                    </>
+                  )}
                 </Tooltip.Content>
               </Tooltip.Portal>
             </Tooltip.Root>
@@ -208,14 +246,44 @@ export default function Header({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={onOpenProbe}
-            className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2.5 font-sans text-xs font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
-          >
-            <Terminal className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
-            <span>Probe</span>
-          </button>
+          {probeDisabled ? (
+            <Tooltip.Root>
+              <Tooltip.Trigger asChild>
+                <span className="inline-flex cursor-not-allowed">
+                  <button
+                    type="button"
+                    disabled
+                    className="pointer-events-none inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2.5 font-sans text-xs font-medium text-text-muted opacity-50"
+                  >
+                    <Terminal
+                      className="h-3.5 w-3.5 text-text-muted"
+                      strokeWidth={1.75}
+                    />
+                    <span>Probe</span>
+                  </button>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Content
+                  side="bottom"
+                  align="end"
+                  sideOffset={6}
+                  className="z-50 max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+                >
+                  Local SEPBox engine required to send live probes.
+                </Tooltip.Content>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenProbe}
+              className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2.5 font-sans text-xs font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
+            >
+              <Terminal className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
+              <span>Probe</span>
+            </button>
+          )}
 
           <button
             type="button"

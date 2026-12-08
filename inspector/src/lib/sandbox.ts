@@ -671,6 +671,9 @@ export async function simulateSandboxProbe(
   };
 }
 
+const SANDBOX_SEP10_JWT =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzZXBib3giLCJzdWIiOiJHQUkzR0oyUTNCMzVBT1pKMzZDNEFORTNKU1M0Tks3V0k2RE5PNFpTSFJZWDZORzdCTVg2VkpFUiIsImlhdCI6MTczMzE0MjgwMCwiZXhwIjoxNzMzMjI5MjAwfQ.sepbox-sandbox-sig";
+
 export function getSandboxProbeForEvent(
   event: TrafficEvent,
   baseUrl: string
@@ -707,8 +710,7 @@ export function getSandboxProbeForEvent(
   } else if (event.path === "/auth" && event.method === "POST") {
     body = JSON.stringify(
       {
-        token:
-          "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzZXBib3giLCJzdWIiOiJHQUkzR0oyUTNCMzVBT1pKMzZDNEFORTNKU1M0Tks3V0k2RE5PNFpTSFJZWDZORzdCTVg2VkpFUiIsImlhdCI6MTczMzE0MjgwMCwiZXhwIjoxNzMzMjI5MjAwfQ.sepbox-sandbox-sig",
+        token: SANDBOX_SEP10_JWT,
       },
       null,
       2
@@ -772,9 +774,16 @@ export function getSandboxProbeForEvent(
   const headers: Record<string, string> = {
     "content-type": contentType,
     "x-request-id": requestId,
-    "x-sepbox-mode": "browser-sandbox",
+    "x-sepbox-mode": "preview-sample",
     "cache-control": "no-store",
   };
+  if (
+    event.path.startsWith("/sep12") ||
+    event.path.startsWith("/sep24") ||
+    event.path.startsWith("/sep38")
+  ) {
+    headers.authorization = `Bearer ${SANDBOX_SEP10_JWT}`;
+  }
   if (event.chaos_injected) {
     headers["x-sepbox-chaos-injected"] = "true";
   }

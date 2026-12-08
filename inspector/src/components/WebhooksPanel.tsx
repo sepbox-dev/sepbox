@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   Check,
   ChevronDown,
@@ -15,16 +16,20 @@ import { WebhookDelivery, WebhookSubscription } from "../types";
 import {
   createWebhook,
   deleteWebhook,
+  EngineMode,
   fetchDeliveries,
   fetchWebhooks,
   replayDelivery,
 } from "../lib/api";
+import { getSandboxDeliveries, getSandboxWebhooks } from "../lib/sandbox";
 import { formatTimestampMs, getStatusColorClass } from "../lib/format";
 import { cn } from "../lib/cn";
 import SegmentedControl from "./SegmentedControl";
 
 interface WebhooksPanelProps {
   onRefreshOverview?: () => void;
+  engineMode?: EngineMode;
+  previewMode?: boolean;
 }
 
 const EVENT_OPTIONS = [
@@ -34,7 +39,12 @@ const EVENT_OPTIONS = [
 
 export default function WebhooksPanel({
   onRefreshOverview,
+  engineMode = "live",
+  previewMode = false,
 }: WebhooksPanelProps) {
+  const liveDisabled = engineMode !== "live";
+  const disabledTooltip =
+    "Local SEPBox engine required for webhook mutations and replay.";
   const [subscriptions, setSubscriptions] = useState<WebhookSubscription[]>([]);
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
   const [loading, setLoading] = useState(false);
@@ -70,7 +80,20 @@ export default function WebhooksPanel({
     return map;
   }, [subscriptions]);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
+    if (engineMode === "offline") {
+      if (previewMode) {
+        setSubscriptions(getSandboxWebhooks().subscriptions);
+        setDeliveries(getSandboxDeliveries(50).deliveries);
+      } else {
+        setSubscriptions([]);
+        setDeliveries([]);
+      }
+      return;
+    }
+    if (engineMode === "connecting") {
+      return;
+    }
     try {
       setLoading(true);
       const [subsRes, delsRes] = await Promise.all([
@@ -80,20 +103,24 @@ export default function WebhooksPanel({
       setSubscriptions(subsRes.subscriptions || []);
       setDeliveries(delsRes.deliveries || []);
     } catch {
-      // handled via sandbox fallback in api.ts
+      // offline transition handled via subscribeEngineMode
     } finally {
       setLoading(false);
     }
-  };
+  }, [engineMode, previewMode]);
 
   useEffect(() => {
-    loadData();
-    const interval = setInterval(loadData, 4000);
+    void loadData();
+    if (engineMode !== "live") return;
+    const interval = setInterval(() => {
+      void loadData();
+    }, 4000);
     return () => clearInterval(interval);
-  }, []);
+  }, [loadData, engineMode]);
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (liveDisabled) return;
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
       setFormError("Webhook URL must start with http:// or https://");
       return;
@@ -125,6 +152,7 @@ export default function WebhooksPanel({
   };
 
   const handleDelete = async (id: string) => {
+    if (liveDisabled) return;
     try {
       await deleteWebhook(id);
       setSubscriptions((prev) => prev.filter((s) => s.id !== id));
@@ -139,6 +167,7 @@ export default function WebhooksPanel({
   };
 
   const handleReplay = async (id: string) => {
+    if (liveDisabled) return;
     setReplayingId(id);
     try {
       const updated = await replayDelivery(id);
@@ -169,7 +198,15 @@ export default function WebhooksPanel({
   };
 
   return (
-    <div className="flex flex-1 flex-col bg-panel text-text-primary font-sans text-xs overflow-y-auto divide-y divide-border-subtle">
+    <Tooltip.Provider delayDuration={200}>
+      <div className="flex flex-1 flex-col bg-panel text-text-primary font-sans text-xs overflow-y-auto divide-y divide-border-subtle">
+        {liveDisabled && (
+          <div className="bg-status-4xx/[0.06] px-3.5 py-2 font-sans text-[11px] text-status-4xx">
+            {previewMode
+              ? "Preview Data (Engine Offline) — webhook mutations & replay disabled."
+              : "Engine offline — connect a local engine to manage webhooks."}
+          </div>
+        )}
       {/* One-Time Signing Secret Alert */}
       {newlyCreatedSecret && (
         <div className="bg-canvas px-3.5 py-3 space-y-2 border-l-2 border-l-status-4xx">
@@ -216,25 +253,53 @@ export default function WebhooksPanel({
         <input
           type="text"
           required
+          disabled={liveDisabled}
           placeholder="http://localhost:9000/webhooks/sepbox"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
-          className="h-7 w-full rounded-[4px] border border-border-subtle bg-canvas px-2.5 font-mono text-[11px] text-text-primary placeholder:text-text-muted focus:border-border-strong focus:outline-none transition-colors"
+          className="h-7 w-full rounded-[4px] border border-border-subtle bg-canvas px-2.5 font-mono text-[11px] text-text-primary placeholder:text-text-muted focus:border-border-strong focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         />
         <div className="flex items-center justify-between gap-2">
           <SegmentedControl
             options={EVENT_OPTIONS}
             value={selectedEvent}
             onChange={(val) => setSelectedEvent(String(val))}
+            disabled={liveDisabled}
             ariaLabel="Webhook event filter"
           />
-          <button
-            type="submit"
-            disabled={registering}
-            className="inline-flex h-7 shrink-0 items-center rounded-[4px] border border-[#F2F2EE] bg-[#F2F2EE] px-2.5 font-sans text-[11px] font-semibold text-[#09090B] transition-colors hover:bg-white disabled:opacity-50 cursor-pointer"
-          >
-            {registering ? "Adding..." : "Subscribe"}
-          </button>
+          {liveDisabled ? (
+            <Tooltip.Root>
+              <Tooltip.Trigger asChild>
+                <span className="inline-flex cursor-not-allowed">
+                  <button
+                    type="submit"
+                    disabled
+                    className="pointer-events-none inline-flex h-7 shrink-0 items-center rounded-[4px] border border-[#F2F2EE] bg-[#F2F2EE] px-2.5 font-sans text-[11px] font-semibold text-[#09090B] opacity-40"
+                  >
+                    Subscribe
+                  </button>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Content
+                  side="top"
+                  align="end"
+                  sideOffset={6}
+                  className="z-50 max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+                >
+                  {disabledTooltip}
+                </Tooltip.Content>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          ) : (
+            <button
+              type="submit"
+              disabled={registering}
+              className="inline-flex h-7 shrink-0 items-center rounded-[4px] border border-[#F2F2EE] bg-[#F2F2EE] px-2.5 font-sans text-[11px] font-semibold text-[#09090B] transition-colors hover:bg-white disabled:opacity-40 cursor-pointer"
+            >
+              {registering ? "Adding..." : "Subscribe"}
+            </button>
+          )}
         </div>
         {formError && (
           <p className="font-sans text-[11px] text-status-5xx">{formError}</p>
@@ -293,8 +358,9 @@ export default function WebhooksPanel({
                 <button
                   type="button"
                   onClick={() => handleDelete(sub.id)}
-                  title="Delete subscription"
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[3px] text-text-muted hover:bg-canvas hover:text-status-5xx cursor-pointer"
+                  disabled={liveDisabled}
+                  title={liveDisabled ? disabledTooltip : "Delete subscription"}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[3px] text-text-muted hover:bg-canvas hover:text-status-5xx disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
@@ -365,36 +431,65 @@ export default function WebhooksPanel({
                         </span>
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => handleReplay(del.id)}
-                        disabled={isReplaying}
-                        className={cn(
-                          "inline-flex h-6 shrink-0 items-center gap-1 rounded-[3px] border px-2 font-sans text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50",
-                          justReplayed
-                            ? "border-status-2xx/40 bg-status-2xx/10 text-status-2xx"
-                            : "border-border-subtle bg-canvas text-text-primary hover:border-border-strong hover:bg-panel"
-                        )}
-                      >
-                        {justReplayed ? (
-                          <Check className="h-2.5 w-2.5" strokeWidth={2} />
-                        ) : (
-                          <RotateCw
-                            className={cn(
-                              "h-2.5 w-2.5",
-                              isReplaying && "animate-spin"
-                            )}
-                            strokeWidth={1.75}
-                          />
-                        )}
-                        <span>
-                          {isReplaying
-                            ? "Sending"
-                            : justReplayed
-                            ? "Replayed"
-                            : "Replay"}
-                        </span>
-                      </button>
+                      {liveDisabled ? (
+                        <Tooltip.Root>
+                          <Tooltip.Trigger asChild>
+                            <span className="inline-flex cursor-not-allowed">
+                              <button
+                                type="button"
+                                disabled
+                                className="pointer-events-none inline-flex h-6 shrink-0 items-center gap-1 rounded-[3px] border border-border-subtle bg-canvas px-2 font-sans text-[10px] font-medium text-text-primary opacity-40"
+                              >
+                                <RotateCw
+                                  className="h-2.5 w-2.5"
+                                  strokeWidth={1.75}
+                                />
+                                <span>Replay</span>
+                              </button>
+                            </span>
+                          </Tooltip.Trigger>
+                          <Tooltip.Portal>
+                            <Tooltip.Content
+                              side="left"
+                              sideOffset={6}
+                              className="z-50 max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+                            >
+                              {disabledTooltip}
+                            </Tooltip.Content>
+                          </Tooltip.Portal>
+                        </Tooltip.Root>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleReplay(del.id)}
+                          disabled={isReplaying}
+                          className={cn(
+                            "inline-flex h-6 shrink-0 items-center gap-1 rounded-[3px] border px-2 font-sans text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-40",
+                            justReplayed
+                              ? "border-status-2xx/40 bg-status-2xx/10 text-status-2xx"
+                              : "border-border-subtle bg-canvas text-text-primary hover:border-border-strong hover:bg-panel"
+                          )}
+                        >
+                          {justReplayed ? (
+                            <Check className="h-2.5 w-2.5" strokeWidth={2} />
+                          ) : (
+                            <RotateCw
+                              className={cn(
+                                "h-2.5 w-2.5",
+                                isReplaying && "animate-spin"
+                              )}
+                              strokeWidth={1.75}
+                            />
+                          )}
+                          <span>
+                            {isReplaying
+                              ? "Sending"
+                              : justReplayed
+                              ? "Replayed"
+                              : "Replay"}
+                          </span>
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pl-4">
@@ -466,5 +561,6 @@ export default function WebhooksPanel({
         </div>
       </div>
     </div>
+    </Tooltip.Provider>
   );
 }

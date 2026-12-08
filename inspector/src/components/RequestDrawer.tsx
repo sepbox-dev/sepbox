@@ -17,7 +17,8 @@ interface RequestDrawerProps {
   anchor: AnchorInfo | null;
   onFireProbe: (path: string) => void;
   onReplaySuccess?: (result: TrafficReplayResponse) => void | Promise<void>;
-  isSandbox?: boolean;
+  isOffline?: boolean;
+  isPreviewMode?: boolean;
 }
 
 export default function RequestDrawer({
@@ -28,7 +29,8 @@ export default function RequestDrawer({
   anchor,
   onFireProbe,
   onReplaySuccess,
-  isSandbox = false,
+  isOffline = false,
+  isPreviewMode = false,
 }: RequestDrawerProps) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -48,7 +50,8 @@ export default function RequestDrawer({
             onClose={() => onOpenChange(false)}
             onFireProbe={onFireProbe}
             onReplaySuccess={onReplaySuccess}
-            isSandbox={isSandbox}
+            isOffline={isOffline}
+            isPreviewMode={isPreviewMode}
           />
         </Dialog.Content>
       </Dialog.Portal>

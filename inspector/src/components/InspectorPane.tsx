@@ -38,7 +38,8 @@ interface InspectorPaneProps {
   onClose: () => void;
   onFireProbe: (path: string) => void;
   onReplaySuccess?: (result: TrafficReplayResponse) => void | Promise<void>;
-  isSandbox?: boolean;
+  isOffline?: boolean;
+  isPreviewMode?: boolean;
 }
 
 type InspectorTab = "overview" | "headers" | "body" | "curl";
@@ -169,7 +170,8 @@ export default function InspectorPane({
   onClose,
   onFireProbe,
   onReplaySuccess,
-  isSandbox = false,
+  isOffline = false,
+  isPreviewMode = false,
 }: InspectorPaneProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("overview");
   const [copiedCurl, setCopiedCurl] = useState(false);
@@ -248,13 +250,17 @@ export default function InspectorPane({
     replayState.eventKey === currentEventKey ? replayState.result : null;
   const replayError =
     replayState.eventKey === currentEventKey ? replayState.error : null;
+  const liveActionsDisabled = isOffline || isPreviewMode;
   const isRecursiveReplay = isReplayTrafficPath(currentPath);
   const replayTargetId = event
     ? event.request_id || (!event.id.startsWith("probe-") ? event.id : "")
     : "";
   const hasReplayTarget = Boolean(replayTargetId);
-  const replayDisabled = isReplaying || isRecursiveReplay || !hasReplayTarget;
-  const replayTooltip = isRecursiveReplay
+  const replayDisabled =
+    liveActionsDisabled || isReplaying || isRecursiveReplay || !hasReplayTarget;
+  const replayTooltip = liveActionsDisabled
+    ? "Local SEPBox engine required to replay requests"
+    : isRecursiveReplay
     ? "Cannot replay a /admin/traffic/.../replay call"
     : !hasReplayTarget
     ? "No captured traffic ID available to replay"
@@ -299,7 +305,9 @@ export default function InspectorPane({
   }, [replayResult]);
 
   const handleReplay = async () => {
-    if (!replayTargetId || isRecursiveReplay || isReplaying) return;
+    if (liveActionsDisabled || !replayTargetId || isRecursiveReplay || isReplaying) {
+      return;
+    }
     const targetKey = currentEventKey;
     setReplayState({
       eventKey: targetKey,
@@ -424,8 +432,10 @@ export default function InspectorPane({
             Inspector
           </span>
           <span className="font-mono text-[10px] text-text-muted">
-            {isSandbox
-              ? "sandbox://local"
+            {isPreviewMode
+              ? "preview://sample-data"
+              : isOffline
+              ? "engine://offline"
               : anchor?.home_domain || "localhost:8000"}
           </span>
         </div>
@@ -894,16 +904,44 @@ export default function InspectorPane({
               </div>
             </div>
 
-            {currentMethod === "GET" && (
-              <button
-                type="button"
-                onClick={() => onFireProbe(currentPath)}
-                className="inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[4px] border border-border-subtle bg-elevated px-3 font-sans text-xs font-medium text-text-primary transition-colors hover:border-border-strong cursor-pointer"
-              >
-                <Play className="h-3 w-3 text-accent" strokeWidth={1.75} />
-                <span>Replay GET Probe</span>
-              </button>
-            )}
+            {currentMethod === "GET" &&
+              (liveActionsDisabled ? (
+                <Tooltip.Root>
+                  <Tooltip.Trigger asChild>
+                    <span className="flex w-full cursor-not-allowed">
+                      <button
+                        type="button"
+                        disabled
+                        className="pointer-events-none inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[4px] border border-border-subtle bg-elevated px-3 font-sans text-xs font-medium text-text-primary opacity-40"
+                      >
+                        <Play
+                          className="h-3 w-3 text-accent"
+                          strokeWidth={1.75}
+                        />
+                        <span>Replay GET Probe</span>
+                      </button>
+                    </span>
+                  </Tooltip.Trigger>
+                  <Tooltip.Portal>
+                    <Tooltip.Content
+                      side="top"
+                      sideOffset={6}
+                      className="z-[60] max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+                    >
+                      Local SEPBox engine required to probe endpoints.
+                    </Tooltip.Content>
+                  </Tooltip.Portal>
+                </Tooltip.Root>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onFireProbe(currentPath)}
+                  className="inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[4px] border border-border-subtle bg-elevated px-3 font-sans text-xs font-medium text-text-primary transition-colors hover:border-border-strong cursor-pointer"
+                >
+                  <Play className="h-3 w-3 text-accent" strokeWidth={1.75} />
+                  <span>Replay GET Probe</span>
+                </button>
+              ))}
           </div>
         )}
 
@@ -952,16 +990,41 @@ export default function InspectorPane({
                 <p className="font-sans text-[11px] text-text-muted">
                   External traffic event captured without a cached response body.
                 </p>
-                {currentMethod === "GET" && (
-                  <button
-                    type="button"
-                    onClick={() => onFireProbe(currentPath)}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
-                  >
-                    <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
-                    <span>Probe GET Response</span>
-                  </button>
-                )}
+                {currentMethod === "GET" &&
+                  (liveActionsDisabled ? (
+                    <Tooltip.Root>
+                      <Tooltip.Trigger asChild>
+                        <span className="inline-flex cursor-not-allowed">
+                          <button
+                            type="button"
+                            disabled
+                            className="pointer-events-none inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2.5 font-sans text-[11px] font-medium text-text-primary opacity-40"
+                          >
+                            <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                            <span>Probe GET Response</span>
+                          </button>
+                        </span>
+                      </Tooltip.Trigger>
+                      <Tooltip.Portal>
+                        <Tooltip.Content
+                          side="top"
+                          sideOffset={6}
+                          className="z-[60] max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+                        >
+                          Local SEPBox engine required to probe endpoints.
+                        </Tooltip.Content>
+                      </Tooltip.Portal>
+                    </Tooltip.Root>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onFireProbe(currentPath)}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                      <span>Probe GET Response</span>
+                    </button>
+                  ))}
               </div>
             )}
           </>

@@ -1,12 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   AlertTriangle,
   Check,
   Download,
+  Eye,
   Pause,
   Play,
+  RefreshCw,
   Search,
   Trash2,
   X,
@@ -32,7 +35,11 @@ interface TrafficPanelProps {
   onToggleAutoRefresh: () => void;
   probingSuite: boolean;
   probingPath: string | null;
-  isSandbox?: boolean;
+  isOffline?: boolean;
+  isPreviewMode?: boolean;
+  engineUrl?: string;
+  onLoadSampleTraffic?: () => void;
+  onRetryConnection?: () => void;
 }
 
 const ROUTE_FILTER_OPTIONS = [
@@ -84,8 +91,14 @@ export default function TrafficPanel({
   onToggleAutoRefresh,
   probingSuite,
   probingPath,
-  isSandbox = false,
+  isOffline = false,
+  isPreviewMode = false,
+  engineUrl = "http://localhost:8000",
+  onLoadSampleTraffic,
+  onRetryConnection,
 }: TrafficPanelProps) {
+  const liveActionsDisabled = isOffline || isPreviewMode;
+  const liveRequiredTooltip = "Local SEPBox engine required for live probes and traffic clearing.";
   const [prefix, setPrefix] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -211,7 +224,8 @@ export default function TrafficPanel({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-panel text-text-primary font-sans text-xs overflow-hidden">
+    <Tooltip.Provider delayDuration={200}>
+      <div className="flex h-full min-h-0 flex-col bg-panel text-text-primary font-sans text-xs overflow-hidden">
       {/* 1. Toolbar (graceful wrap on 1280px-1366px laptop viewports) */}
       <div className="sticky top-0 z-20 flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-canvas px-3 py-1.5">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -283,26 +297,61 @@ export default function TrafficPanel({
           >
             {!autoRefresh ? (
               <Pause className="h-3 w-3" strokeWidth={1.75} />
-            ) : isSandbox ? (
+            ) : isPreviewMode ? (
               <span className="h-1.5 w-1.5 rounded-full bg-status-4xx/80" />
+            ) : isOffline ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-status-5xx" />
             ) : (
               <span className="h-1.5 w-1.5 rounded-full bg-status-2xx" />
             )}
             <span>
-              {!autoRefresh ? "Paused" : isSandbox ? "Sandbox" : "Live"}
+              {!autoRefresh
+                ? "Paused"
+                : isPreviewMode
+                ? "Preview"
+                : isOffline
+                ? "Offline"
+                : "Live"}
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={onRunProbeSuite}
-            disabled={probingSuite}
-            title="Run 4-endpoint SEP protocol probe suite"
-            className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated disabled:opacity-40 cursor-pointer"
-          >
-            <Play className="h-3 w-3 text-accent" strokeWidth={1.75} />
-            <span>{probingSuite ? "Running" : "Suite"}</span>
-          </button>
+          {liveActionsDisabled ? (
+            <Tooltip.Root>
+              <Tooltip.Trigger asChild>
+                <span className="inline-flex cursor-not-allowed">
+                  <button
+                    type="button"
+                    disabled
+                    className="pointer-events-none inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2 font-sans text-[11px] font-medium text-text-primary opacity-40"
+                  >
+                    <Play className="h-3 w-3 text-accent" strokeWidth={1.75} />
+                    <span>Suite</span>
+                  </button>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Content
+                  side="bottom"
+                  align="end"
+                  sideOffset={6}
+                  className="z-50 max-w-xs rounded-[4px] border border-border-strong bg-panel px-2.5 py-1.5 font-sans text-[11px] leading-snug text-text-secondary"
+                >
+                  {liveRequiredTooltip}
+                </Tooltip.Content>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          ) : (
+            <button
+              type="button"
+              onClick={onRunProbeSuite}
+              disabled={probingSuite}
+              title="Run 4-endpoint SEP protocol probe suite"
+              className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-2 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated disabled:opacity-40 cursor-pointer"
+            >
+              <Play className="h-3 w-3 text-accent" strokeWidth={1.75} />
+              <span>{probingSuite ? "Running" : "Suite"}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -328,8 +377,12 @@ export default function TrafficPanel({
           <button
             type="button"
             onClick={onClearTraffic}
-            disabled={events.length === 0}
-            title="Clear traffic stream"
+            disabled={events.length === 0 || liveActionsDisabled}
+            title={
+              liveActionsDisabled
+                ? liveRequiredTooltip
+                : "Clear traffic stream"
+            }
             className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] border border-border-subtle bg-panel text-text-secondary transition-colors hover:border-border-strong hover:bg-elevated hover:text-status-5xx disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -356,12 +409,16 @@ export default function TrafficPanel({
               <div className="space-y-1">
                 <p className="font-sans text-xs font-medium text-text-primary">
                   {events.length === 0
-                    ? "No traffic buffered"
+                    ? isOffline && !isPreviewMode
+                      ? "Engine offline"
+                      : "No traffic buffered"
                     : "No matching requests"}
                 </p>
                 <p className="font-sans text-[11px] text-text-muted">
                   {events.length === 0
-                    ? "Fire a protocol probe or run the SEP suite to populate the stream."
+                    ? isOffline && !isPreviewMode
+                      ? `Could not reach ${engineUrl}. Load sample SEP-10, SEP-24, and SEP-38 traffic to preview the UI or retry connecting.`
+                      : "Fire a protocol probe or run the SEP suite to populate the stream."
                     : "Clear active search or status filters to view buffered events."}
                 </p>
               </div>
@@ -378,6 +435,29 @@ export default function TrafficPanel({
                 >
                   Reset Filters
                 </button>
+              ) : isOffline && !isPreviewMode ? (
+                <div className="space-y-2 pt-1 border-t border-border-subtle">
+                  {onLoadSampleTraffic && (
+                    <button
+                      type="button"
+                      onClick={onLoadSampleTraffic}
+                      className="inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[4px] border border-accent bg-accent px-3 font-sans text-xs font-medium text-text-primary transition-colors hover:border-accent-hover hover:bg-accent-hover cursor-pointer"
+                    >
+                      <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>Load Sample SEP Traffic (Preview Mode)</span>
+                    </button>
+                  )}
+                  {onRetryConnection && (
+                    <button
+                      type="button"
+                      onClick={onRetryConnection}
+                      className="inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[4px] border border-border-subtle bg-panel px-3 font-sans text-xs font-medium text-text-secondary transition-colors hover:border-border-strong hover:bg-elevated hover:text-text-primary cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                      <span>Retry Connection</span>
+                    </button>
+                  )}
+                </div>
               ) : (
                 <div className="space-y-2 pt-1 border-t border-border-subtle">
                   <button
@@ -502,5 +582,6 @@ export default function TrafficPanel({
         )}
       </div>
     </div>
+    </Tooltip.Provider>
   );
 }
