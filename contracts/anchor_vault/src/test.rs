@@ -1,8 +1,8 @@
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
     token::{Client as TokenClient, StellarAssetClient},
-    BytesN, Env, IntoVal,
+    BytesN, Env, IntoVal, Map, Symbol, Val, Vec,
 };
 
 fn setup_env() -> (Env, Address, Address, Address, Address, Address) {
@@ -793,4 +793,284 @@ fn test_settle_deposit_requires_active_operator_and_revokes_previous_operator() 
     assert!(settle_as(&rotated_operator, &tx2, 25_0000000).is_ok());
     assert_eq!(token_client.balance(&user), 50_0000000);
     assert_eq!(token_client.balance(&vault_id), 150_0000000);
+}
+
+fn event_data(env: &Env, entries: &[(Symbol, Val)]) -> Val {
+    let mut data: Map<Symbol, Val> = Map::new(env);
+    for (key, value) in entries {
+        data.set(key.clone(), *value);
+    }
+    data.into_val(env)
+}
+
+fn assert_single_vault_event(
+    env: &Env,
+    vault_id: &Address,
+    expected_topics: Vec<Val>,
+    expected_data: Val,
+) {
+    let expected: Vec<(Address, Vec<Val>, Val)> =
+        soroban_sdk::vec![env, (vault_id.clone(), expected_topics, expected_data)];
+    assert_eq!(env.events().all().filter_by_contract(vault_id), expected);
+}
+
+fn assert_no_vault_events(env: &Env, vault_id: &Address) {
+    let empty: Vec<(Address, Vec<Val>, Val)> = soroban_sdk::vec![env];
+    assert_eq!(env.events().all().filter_by_contract(vault_id), empty);
+}
+
+#[test]
+fn test_lifecycle_operations_emit_expected_vault_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let operator = Address::generate(&env);
+    let user = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let sac = env.register_stellar_asset_contract_v2(token_admin);
+    let token_id = sac.address();
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+
+    let vault_id = env.register(AnchorVaultContract, ());
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+
+    // 1. initialize -> ["vault", "init"]
+    client.initialize(&admin, &operator, &token_id);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "init").into_val(&env),
+        ],
+        event_data(
+            &env,
+            &[
+                (Symbol::new(&env, "admin"), admin.into_val(&env)),
+                (Symbol::new(&env, "operator"), operator.into_val(&env)),
+                (Symbol::new(&env, "token"), token_id.into_val(&env)),
+            ],
+        ),
+    );
+
+    sac_admin.mint(&admin, &500_0000000);
+    sac_admin.mint(&user, &200_0000000);
+
+    // 2. fund_vault -> ["vault", "funded", from] (filters out SAC transfer event)
+    let balance = client.fund_vault(&admin, &500_0000000);
+    assert_eq!(balance, 500_0000000);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "funded").into_val(&env),
+            admin.into_val(&env),
+        ],
+        event_data(
+            &env,
+            &[(Symbol::new(&env, "amount"), 500_0000000_i128.into_val(&env))],
+        ),
+    );
+
+    // 3. settle_deposit -> ["vault", "deposit", tx_id]
+    let dep_tx_id = BytesN::from_array(&env, &[81_u8; 32]);
+    client.settle_deposit(&dep_tx_id, &user, &150_0000000, &2_0000000);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "deposit").into_val(&env),
+            dep_tx_id.into_val(&env),
+        ],
+        event_data(
+            &env,
+            &[
+                (Symbol::new(&env, "recipient"), user.into_val(&env)),
+                (Symbol::new(&env, "amount"), 150_0000000_i128.into_val(&env)),
+                (Symbol::new(&env, "fee"), 2_0000000_i128.into_val(&env)),
+            ],
+        ),
+    );
+
+    // 4. record_withdrawal -> ["vault", "withdraw", tx_id]
+    let wd_tx_id = BytesN::from_array(&env, &[82_u8; 32]);
+    client.record_withdrawal(&wd_tx_id, &user, &80_0000000, &3_0000000);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "withdraw").into_val(&env),
+            wd_tx_id.into_val(&env),
+        ],
+        event_data(
+            &env,
+            &[
+                (Symbol::new(&env, "sender"), user.into_val(&env)),
+                (Symbol::new(&env, "amount"), 80_0000000_i128.into_val(&env)),
+                (Symbol::new(&env, "fee"), 3_0000000_i128.into_val(&env)),
+            ],
+        ),
+    );
+
+    // 5. withdraw_fees -> ["vault", "fees", recipient] (5 accrued - 2 swept = 3 remaining)
+    let remaining_fees = client.withdraw_fees(&treasury, &2_0000000);
+    assert_eq!(remaining_fees, 3_0000000);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "fees").into_val(&env),
+            treasury.into_val(&env),
+        ],
+        event_data(
+            &env,
+            &[
+                (Symbol::new(&env, "amount"), 2_0000000_i128.into_val(&env)),
+                (
+                    Symbol::new(&env, "remaining_fees"),
+                    3_0000000_i128.into_val(&env),
+                ),
+            ],
+        ),
+    );
+
+    // 6. set_operator (distinct new address) -> ["vault", "operator"]
+    let new_operator = Address::generate(&env);
+    client.set_operator(&new_operator);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "operator").into_val(&env),
+        ],
+        event_data(
+            &env,
+            &[(
+                Symbol::new(&env, "new_operator"),
+                new_operator.into_val(&env),
+            )],
+        ),
+    );
+
+    // 7. set_paused(true) & set_paused(false) -> ["vault", "paused"]
+    client.set_paused(&true);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "paused").into_val(&env),
+        ],
+        event_data(&env, &[(Symbol::new(&env, "paused"), true.into_val(&env))]),
+    );
+
+    client.set_paused(&false);
+    assert_single_vault_event(
+        &env,
+        &vault_id,
+        soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "vault").into_val(&env),
+            Symbol::new(&env, "paused").into_val(&env),
+        ],
+        event_data(&env, &[(Symbol::new(&env, "paused"), false.into_val(&env))]),
+    );
+}
+
+#[test]
+fn test_rejected_calls_do_not_emit_vault_events() {
+    let (env, admin, operator, user, token_id, vault_id) = setup_env();
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+
+    sac_admin.mint(&admin, &100_0000000);
+    sac_admin.mint(&user, &100_0000000);
+    client.fund_vault(&admin, &100_0000000);
+
+    // Invalid funding amounts emit no vault events
+    assert!(matches!(
+        client.try_fund_vault(&admin, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    assert!(matches!(
+        client.try_fund_vault(&admin, &-10_0000000),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    // Invalid and oversized deposit settlements emit no vault events
+    let tx_zero = BytesN::from_array(&env, &[91_u8; 32]);
+    assert!(matches!(
+        client.try_settle_deposit(&tx_zero, &user, &0, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    let tx_over = BytesN::from_array(&env, &[92_u8; 32]);
+    assert!(matches!(
+        client.try_settle_deposit(&tx_over, &user, &100_0000001, &0),
+        Err(Ok(VaultError::InsufficientLiquidity))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    // Invalid withdrawal amounts/fees emit no vault events
+    let tx_wd_bad = BytesN::from_array(&env, &[93_u8; 32]);
+    assert!(matches!(
+        client.try_record_withdrawal(&tx_wd_bad, &user, &0, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    assert!(matches!(
+        client.try_record_withdrawal(&tx_wd_bad, &user, &10_0000000, &10_0000000),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    // Invalid and excess fee withdrawals emit no vault events
+    let treasury = Address::generate(&env);
+    assert!(matches!(
+        client.try_withdraw_fees(&treasury, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    assert!(matches!(
+        client.try_withdraw_fees(&treasury, &1_0000000),
+        Err(Ok(VaultError::InsufficientLiquidity))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    // Duplicate settlement attempt emits no vault event
+    let tx_dup = BytesN::from_array(&env, &[94_u8; 32]);
+    client.settle_deposit(&tx_dup, &user, &25_0000000, &1_0000000);
+    assert!(matches!(
+        client.try_settle_deposit(&tx_dup, &user, &25_0000000, &1_0000000),
+        Err(Ok(VaultError::DuplicateSettlement))
+    ));
+    assert_no_vault_events(&env, &vault_id);
+
+    // Re-initialization attempt emits no vault event
+    assert!(matches!(
+        client.try_initialize(&admin, &operator, &token_id),
+        Err(Ok(VaultError::AlreadyInitialized))
+    ));
+    assert_no_vault_events(&env, &vault_id);
 }

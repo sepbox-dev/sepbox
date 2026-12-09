@@ -1,0 +1,16 @@
+# Normalize all text files to LF across Windows, macOS, and Linux
+* text=auto eol=lf
+
+# Explicitly enforce LF on shell scripts
+*.sh text eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.wasm binary
+*.woff binary
+*.woff2 binary
