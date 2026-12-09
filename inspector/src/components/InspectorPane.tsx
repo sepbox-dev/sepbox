@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  KeyRound,
   Play,
   RefreshCw,
   RotateCw,
@@ -22,9 +23,12 @@ import {
 import {
   generateCurl,
   getEngineUrl,
+  getIdempotencyKey,
+  isIdempotencyReplayed,
   isReplayTrafficPath,
   replayTrafficRequest,
 } from "../lib/api";
+import { computeLineDiff, normalizeBodyForComparison } from "../lib/diff";
 import { formatTimestampMs, getStatusColorClass } from "../lib/format";
 import { isTextInputEvent } from "../lib/keyboard";
 import { extractStellarArtifacts } from "../lib/stellar";
@@ -163,6 +167,16 @@ function CodeBlock({
   );
 }
 
+function formatLatencyDelta(deltaMs: number): string {
+  if (Math.abs(deltaMs) < 0.05) {
+    return "0 ms";
+  }
+  const sign = deltaMs > 0 ? "+" : "-";
+  const abs = Math.abs(deltaMs);
+  const formatted = abs >= 10 ? String(Math.round(abs)) : abs.toFixed(1);
+  return `${sign}${formatted} ms`;
+}
+
 export default function InspectorPane({
   event,
   probeResult,
@@ -179,24 +193,33 @@ export default function InspectorPane({
   const [copiedBody, setCopiedBody] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedIdempotencyKey, setCopiedIdempotencyKey] = useState(false);
   const [copiedReplayBody, setCopiedReplayBody] = useState(false);
   const [replayState, setReplayState] = useState<{
     eventKey: string;
     loading: boolean;
     result: TrafficReplayResponse | null;
     error: string | null;
+    viewMode: "body" | "diff";
   }>({
     eventKey: "",
     loading: false,
     result: null,
     error: null,
+    viewMode: "body",
   });
   const replayCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idempotencyCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
 
   useEffect(() => {
     return () => {
       if (replayCopyTimerRef.current) {
         clearTimeout(replayCopyTimerRef.current);
+      }
+      if (idempotencyCopyTimerRef.current) {
+        clearTimeout(idempotencyCopyTimerRef.current);
       }
     };
   }, []);
@@ -250,6 +273,13 @@ export default function InspectorPane({
     replayState.eventKey === currentEventKey ? replayState.result : null;
   const replayError =
     replayState.eventKey === currentEventKey ? replayState.error : null;
+  const replayViewMode: "body" | "diff" =
+    replayState.eventKey === currentEventKey ? replayState.viewMode : "body";
+  const idempotencyKey = getIdempotencyKey(event, probeResult?.headers);
+  const isIdempotentHit = isIdempotencyReplayed(event, probeResult?.headers);
+  const isReplayIdempotentHit = replayResult
+    ? isIdempotencyReplayed(null, replayResult.headers)
+    : false;
   const liveActionsDisabled = isOffline || isPreviewMode;
   const isRecursiveReplay = isReplayTrafficPath(currentPath);
   const replayTargetId = event
@@ -304,6 +334,55 @@ export default function InspectorPane({
     };
   }, [replayResult]);
 
+  const originalBodyText = probeResult?.body ?? event?.response_body ?? null;
+
+  const replayComparison = useMemo(() => {
+    if (!replayResult) return null;
+    const statusChanged = replayResult.status_code !== currentStatus;
+    const latencyDeltaMs = replayResult.duration_ms - currentDuration;
+
+    if (originalBodyText === null) {
+      return {
+        statusChanged,
+        latencyDeltaMs,
+        hasOriginalBody: false as const,
+        bodiesIdentical: false,
+        diffLines: [] as ReturnType<typeof computeLineDiff>,
+        addedCount: 0,
+        removedCount: 0,
+      };
+    }
+
+    const origNorm = normalizeBodyForComparison(originalBodyText);
+    const repNorm = normalizeBodyForComparison(formattedReplayBody.text);
+    const bodiesIdentical = origNorm.canonical === repNorm.canonical;
+    const diffLines = bodiesIdentical
+      ? []
+      : computeLineDiff(origNorm.pretty, repNorm.pretty);
+    let addedCount = 0;
+    let removedCount = 0;
+    for (const line of diffLines) {
+      if (line.type === "added") addedCount++;
+      else if (line.type === "removed") removedCount++;
+    }
+
+    return {
+      statusChanged,
+      latencyDeltaMs,
+      hasOriginalBody: true as const,
+      bodiesIdentical,
+      diffLines,
+      addedCount,
+      removedCount,
+    };
+  }, [
+    replayResult,
+    currentStatus,
+    currentDuration,
+    originalBodyText,
+    formattedReplayBody.text,
+  ]);
+
   const handleReplay = async () => {
     if (liveActionsDisabled || !replayTargetId || isRecursiveReplay || isReplaying) {
       return;
@@ -314,12 +393,19 @@ export default function InspectorPane({
       loading: true,
       result: null,
       error: null,
+      viewMode: "body",
     });
     try {
       const result = await replayTrafficRequest(replayTargetId);
       setReplayState((prev) =>
         prev.eventKey === targetKey
-          ? { eventKey: targetKey, loading: false, result, error: null }
+          ? {
+              eventKey: targetKey,
+              loading: false,
+              result,
+              error: null,
+              viewMode: "body",
+            }
           : prev
       );
       if (result.replayed_entry_id) {
@@ -329,7 +415,13 @@ export default function InspectorPane({
       const message = err instanceof Error ? err.message : String(err);
       setReplayState((prev) =>
         prev.eventKey === targetKey
-          ? { eventKey: targetKey, loading: false, result: null, error: message }
+          ? {
+              eventKey: targetKey,
+              loading: false,
+              result: null,
+              error: message,
+              viewMode: "body",
+            }
           : prev
       );
     }
@@ -341,7 +433,26 @@ export default function InspectorPane({
       loading: false,
       result: null,
       error: null,
+      viewMode: "body",
     });
+  };
+
+  const handleSetReplayViewMode = (mode: "body" | "diff") => {
+    setReplayState((prev) =>
+      prev.eventKey === currentEventKey ? { ...prev, viewMode: mode } : prev
+    );
+  };
+
+  const handleCopyIdempotencyKey = () => {
+    if (!idempotencyKey) return;
+    navigator.clipboard.writeText(idempotencyKey);
+    setCopiedIdempotencyKey(true);
+    if (idempotencyCopyTimerRef.current) {
+      clearTimeout(idempotencyCopyTimerRef.current);
+    }
+    idempotencyCopyTimerRef.current = setTimeout(() => {
+      setCopiedIdempotencyKey(false);
+    }, 1800);
   };
 
   const handleCopyReplayBody = () => {
@@ -378,11 +489,24 @@ export default function InspectorPane({
     if (requestId) {
       derived.push(["x-request-id", requestId]);
     }
+    if (idempotencyKey) {
+      derived.push(["idempotency-key", idempotencyKey]);
+    }
+    if (isIdempotentHit) {
+      derived.push(["x-idempotency-replayed", "true"]);
+    }
     if (isChaos) {
       derived.push(["x-sepbox-chaos-injected", "true"]);
     }
     return derived;
-  }, [probeResult, contentType, requestId, isChaos]);
+  }, [
+    probeResult,
+    contentType,
+    requestId,
+    idempotencyKey,
+    isIdempotentHit,
+    isChaos,
+  ]);
 
   const stellarArtifacts = useMemo(() => {
     if (!event && !probeResult) {
@@ -669,6 +793,53 @@ export default function InspectorPane({
         )}
       </div>
 
+      {/* 2.25. Idempotency Metadata Strip */}
+      {(idempotencyKey || isIdempotentHit) && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-panel px-3 py-1.5 font-mono text-[11px]">
+          {idempotencyKey ? (
+            <button
+              type="button"
+              onClick={handleCopyIdempotencyKey}
+              title={`Idempotency-Key: ${idempotencyKey} (click to copy)`}
+              className="inline-flex min-w-0 items-center gap-1.5 rounded-[3px] border border-border-subtle bg-canvas px-1.5 py-0.5 text-[10px] text-text-secondary transition-colors hover:border-border-strong hover:text-text-primary cursor-pointer"
+            >
+              <KeyRound
+                className="h-2.5 w-2.5 shrink-0 text-accent"
+                strokeWidth={1.75}
+              />
+              <span className="shrink-0 font-sans text-text-muted">
+                Idempotency-Key
+              </span>
+              <span className="max-w-[150px] truncate text-text-primary">
+                {idempotencyKey}
+              </span>
+              {copiedIdempotencyKey ? (
+                <Check
+                  className="h-2.5 w-2.5 shrink-0 text-status-2xx"
+                  strokeWidth={1.75}
+                />
+              ) : (
+                <Copy
+                  className="h-2.5 w-2.5 shrink-0 text-text-muted"
+                  strokeWidth={1.75}
+                />
+              )}
+            </button>
+          ) : (
+            <span />
+          )}
+
+          {isIdempotentHit && (
+            <span
+              className="inline-flex shrink-0 items-center rounded-[3px] border border-status-2xx/35 bg-status-2xx/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide text-status-2xx"
+              title="Served from Idempotency-Key cache (X-Idempotency-Replayed: true)"
+            >
+              Idempotent Cache Hit
+            </span>
+          )}
+        </div>
+      )}
+
       {/* 2.5. Stellar Artifacts (SEP-10 JWT Quick-Decode & Entity Deep-Links) */}
       <StellarArtifactsStrip artifacts={stellarArtifacts} />
 
@@ -705,27 +876,77 @@ export default function InspectorPane({
         </div>
       )}
 
-      {replayResult && (
+      {replayResult && replayComparison && (
         <div className="shrink-0 border-b border-border-subtle bg-[#0B0B0E] px-3 py-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
               <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-text-muted">
                 Replay Result
               </span>
-              <span
-                className={cn(
-                  "rounded-[3px] border border-border-subtle bg-canvas px-1.5 py-0.5 font-semibold",
-                  getStatusColorClass(replayResult.status_code)
-                )}
-              >
-                {replayResult.status_code}
-              </span>
+
+              {replayComparison.statusChanged ? (
+                <span
+                  className="inline-flex items-center gap-1 rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 py-0.5 font-semibold"
+                  title={`Status changed from ${currentStatus} to ${replayResult.status_code}`}
+                >
+                  <span className={getStatusColorClass(currentStatus)}>
+                    {currentStatus}
+                  </span>
+                  <span className="text-text-muted">→</span>
+                  <span
+                    className={getStatusColorClass(replayResult.status_code)}
+                  >
+                    {replayResult.status_code}
+                  </span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className={cn(
+                      "rounded-[3px] border border-border-subtle bg-canvas px-1.5 py-0.5 font-semibold",
+                      getStatusColorClass(replayResult.status_code)
+                    )}
+                  >
+                    {replayResult.status_code}
+                  </span>
+                  <span className="font-sans text-[10px] text-text-muted">
+                    (unchanged)
+                  </span>
+                </span>
+              )}
+
               <span className="text-text-secondary">
                 {replayResult.duration_ms.toFixed(1)} ms
               </span>
+
+              <span
+                className={cn(
+                  "rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium",
+                  replayComparison.latencyDeltaMs < -0.05
+                    ? "border-status-2xx/30 bg-status-2xx/10 text-status-2xx"
+                    : replayComparison.latencyDeltaMs > 0.05
+                    ? "border-status-4xx/30 bg-status-4xx/10 text-status-4xx"
+                    : "border-border-subtle bg-canvas text-text-muted"
+                )}
+                title={`Latency delta vs. original (${currentDuration.toFixed(
+                  1
+                )} ms)`}
+              >
+                {formatLatencyDelta(replayComparison.latencyDeltaMs)}
+              </span>
+
               {replayResult.chaos_injected && (
                 <span className="rounded-[3px] border border-chaos-armed/40 bg-chaos-armed/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-chaos-armed">
                   CHAOS
+                </span>
+              )}
+
+              {isReplayIdempotentHit && (
+                <span
+                  className="rounded-[3px] border border-status-2xx/35 bg-status-2xx/10 px-1.5 py-0.5 text-[9px] font-semibold tracking-wide text-status-2xx"
+                  title="Replay response served from Idempotency-Key cache (X-Idempotency-Replayed: true)"
+                >
+                  Idempotent Cache Hit
                 </span>
               )}
             </div>
@@ -760,15 +981,103 @@ export default function InspectorPane({
             </div>
           </div>
 
-          <pre className="max-h-40 overflow-auto rounded-[4px] border border-border-subtle bg-canvas p-2.5 font-mono text-[11px] leading-relaxed text-text-primary select-text">
-            {formattedReplayBody.isValidJson ? (
-              <code>{renderJsonValue(formattedReplayBody.parsedValue, 0)}</code>
-            ) : formattedReplayBody.text ? (
-              <code>{formattedReplayBody.text}</code>
+          {/* Body Comparison Indicator & Replayed Body / Diff Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {!replayComparison.hasOriginalBody ? (
+              <span className="font-sans text-[10px] text-text-muted">
+                Original response body not captured for comparison
+              </span>
+            ) : replayComparison.bodiesIdentical ? (
+              <span className="inline-flex items-center gap-1 font-sans text-[10px] font-medium text-status-2xx">
+                <Check className="h-3 w-3" strokeWidth={2} />
+                <span>Identical response body</span>
+              </span>
             ) : (
-              <code className="text-text-muted">(empty response body)</code>
+              <span className="inline-flex items-center gap-1.5 font-sans text-[10px] font-medium text-status-4xx">
+                <span className="h-1.5 w-1.5 rounded-full bg-status-4xx" />
+                <span>Response body changed</span>
+                <span className="mono-data text-[10px] text-text-muted">
+                  (+{replayComparison.addedCount} / -
+                  {replayComparison.removedCount})
+                </span>
+              </span>
             )}
-          </pre>
+
+            {replayComparison.hasOriginalBody &&
+              !replayComparison.bodiesIdentical && (
+                <div
+                  role="group"
+                  aria-label="Replay response view mode"
+                  className="inline-flex items-center overflow-hidden rounded-[3px] border border-border-subtle bg-canvas font-sans text-[10px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSetReplayViewMode("body")}
+                    className={cn(
+                      "px-2 py-0.5 transition-colors cursor-pointer",
+                      replayViewMode === "body"
+                        ? "bg-elevated font-medium text-text-primary"
+                        : "text-text-muted hover:text-text-secondary"
+                    )}
+                  >
+                    Replayed Body
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetReplayViewMode("diff")}
+                    className={cn(
+                      "border-l border-border-subtle px-2 py-0.5 transition-colors cursor-pointer",
+                      replayViewMode === "diff"
+                        ? "bg-elevated font-medium text-text-primary"
+                        : "text-text-muted hover:text-text-secondary"
+                    )}
+                  >
+                    Diff Lines
+                  </button>
+                </div>
+              )}
+          </div>
+
+          {replayViewMode === "diff" &&
+          replayComparison.hasOriginalBody &&
+          !replayComparison.bodiesIdentical ? (
+            <div className="max-h-44 overflow-auto rounded-[4px] border border-border-subtle bg-canvas py-1 font-mono text-[11px] leading-relaxed select-text">
+              {replayComparison.diffLines.map((line, idx) => (
+                <div
+                  key={idx}
+                  className={cn(
+                    "whitespace-pre px-2.5",
+                    line.type === "removed" &&
+                      "bg-status-5xx/10 text-status-5xx",
+                    line.type === "added" &&
+                      "bg-status-2xx/10 text-status-2xx",
+                    line.type === "equal" && "text-text-muted"
+                  )}
+                >
+                  <span className="mr-2 inline-block w-2.5 select-none opacity-75">
+                    {line.type === "removed"
+                      ? "-"
+                      : line.type === "added"
+                      ? "+"
+                      : " "}
+                  </span>
+                  {line.text}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <pre className="max-h-40 overflow-auto rounded-[4px] border border-border-subtle bg-canvas p-2.5 font-mono text-[11px] leading-relaxed text-text-primary select-text">
+              {formattedReplayBody.isValidJson ? (
+                <code>
+                  {renderJsonValue(formattedReplayBody.parsedValue, 0)}
+                </code>
+              ) : formattedReplayBody.text ? (
+                <code>{formattedReplayBody.text}</code>
+              ) : (
+                <code className="text-text-muted">(empty response body)</code>
+              )}
+            </pre>
+          )}
         </div>
       )}
 

@@ -150,6 +150,10 @@ async def traffic_inspector_middleware(request: Request, call_next):
         "duration_ms": duration_ms,
         "content_type": response.headers.get("content-type", ""),
         "chaos_injected": response.headers.get("x-sepbox-chaos-injected") == "true",
+        "idempotency_key": request.headers.get("idempotency-key") or None,
+        "idempotency_replayed": (
+            response.headers.get("x-idempotency-replayed", "").lower() == "true"
+        ),
     }
     replay_payload: dict[str, object] = {
         "method": request.method,

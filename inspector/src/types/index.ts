@@ -71,6 +71,12 @@ export interface TrafficEvent {
   duration_ms: number;
   content_type?: string;
   chaos_injected: boolean;
+  idempotency_key?: string | null;
+  idempotency_replayed?: boolean;
+  request_headers?: Record<string, string>;
+  response_headers?: Record<string, string>;
+  headers?: Record<string, string>;
+  response_body?: string;
 }
 
 export interface TrafficLogResponse {

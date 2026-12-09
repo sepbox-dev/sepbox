@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { TrafficEvent } from "../types";
+import { getIdempotencyKey, isIdempotencyReplayed } from "../lib/api";
 import { isTextInputEvent } from "../lib/keyboard";
 import {
   formatTimestampMs,
@@ -141,7 +142,8 @@ export default function TrafficPanel({
         e.query.toLowerCase().includes(term) ||
         e.method.toLowerCase().includes(term) ||
         String(e.status_code).includes(term) ||
-        (e.request_id?.toLowerCase().includes(term) ?? false)
+        (e.request_id?.toLowerCase().includes(term) ?? false) ||
+        (getIdempotencyKey(e)?.toLowerCase().includes(term) ?? false)
       );
     });
   }, [events, prefix, statusFilter, searchQuery]);
@@ -497,6 +499,7 @@ export default function TrafficPanel({
             const isSelected = selectedEventId === evt.id;
             const sepLabel = getSepProtocolLabel(evt.path);
             const highLatency = evt.duration_ms >= 500;
+            const idempotentHit = isIdempotencyReplayed(evt);
 
             return (
               <button
@@ -543,6 +546,15 @@ export default function TrafficPanel({
                   {sepLabel && (
                     <span className="shrink-0 rounded-[3px] border border-border-subtle bg-canvas px-1 py-px font-mono text-[9px] leading-none text-text-muted">
                       {sepLabel}
+                    </span>
+                  )}
+
+                  {idempotentHit && (
+                    <span
+                      className="inline-flex shrink-0 items-center rounded-[3px] border border-status-2xx/35 bg-status-2xx/10 px-1 py-px font-mono text-[9px] font-semibold leading-none tracking-wider text-status-2xx"
+                      title="Served from Idempotency-Key cache (X-Idempotency-Replayed: true)"
+                    >
+                      IDEMPOTENT
                     </span>
                   )}
 

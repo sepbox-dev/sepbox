@@ -5,6 +5,7 @@ import {
   ChaosSnapshot,
   HealthResponse,
   ProbeResult,
+  TrafficEvent,
   TrafficLogResponse,
   TrafficReplayResponse,
   WebhookDelivery,
@@ -238,6 +239,81 @@ export async function clearTraffic(): Promise<{ status: string; count: number }>
   return requestLive<{ status: string; count: number }>("/admin/traffic", {
     method: "DELETE",
   });
+}
+
+export function getHeaderCaseInsensitive(
+  headers: Record<string, string> | null | undefined,
+  headerName: string
+): string | null {
+  if (!headers) return null;
+  const target = headerName.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) {
+      return value;
+    }
+  }
+  return null;
+}
+
+export function getIdempotencyKey(
+  event?: Pick<
+    TrafficEvent,
+    "idempotency_key" | "request_headers" | "headers"
+  > | null,
+  headers?: Record<string, string> | null
+): string | null {
+  const direct = event?.idempotency_key?.trim();
+  if (direct) return direct;
+  const fromReqHeaders = getHeaderCaseInsensitive(
+    event?.request_headers,
+    "Idempotency-Key"
+  )?.trim();
+  if (fromReqHeaders) return fromReqHeaders;
+  const fromEventHeaders = getHeaderCaseInsensitive(
+    event?.headers,
+    "Idempotency-Key"
+  )?.trim();
+  if (fromEventHeaders) return fromEventHeaders;
+  const fromExtra = getHeaderCaseInsensitive(
+    headers,
+    "Idempotency-Key"
+  )?.trim();
+  return fromExtra || null;
+}
+
+export function isIdempotencyReplayed(
+  event?: Pick<
+    TrafficEvent,
+    "idempotency_replayed" | "response_headers" | "headers"
+  > | null,
+  headers?: Record<string, string> | null
+): boolean {
+  if (event?.idempotency_replayed) return true;
+  if (
+    getHeaderCaseInsensitive(
+      event?.response_headers,
+      "X-Idempotency-Replayed"
+    )?.toLowerCase() === "true"
+  ) {
+    return true;
+  }
+  if (
+    getHeaderCaseInsensitive(
+      event?.headers,
+      "X-Idempotency-Replayed"
+    )?.toLowerCase() === "true"
+  ) {
+    return true;
+  }
+  if (
+    getHeaderCaseInsensitive(
+      headers,
+      "X-Idempotency-Replayed"
+    )?.toLowerCase() === "true"
+  ) {
+    return true;
+  }
+  return false;
 }
 
 const RECURSIVE_REPLAY_RE = /^\/admin\/traffic(?:\/[^/]+)*\/replay\/?$/;
