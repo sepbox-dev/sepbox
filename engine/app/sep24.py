@@ -12,6 +12,13 @@ from sqlalchemy.orm import Session
 
 from app.config import get_anchor_keypair, get_settings
 from app.db import get_db
+from app.idempotency import (
+    IDEMPOTENCY_KEY_HEADER,
+    compute_request_fingerprint,
+    lookup_idempotent_response,
+    store_idempotent_response,
+    validate_idempotency_key,
+)
 from app.models import Quote, Sep24Transaction, utc_now
 from app.sep10 import get_authenticated_account
 from app.webhooks import dispatch_transaction_webhook
@@ -141,22 +148,17 @@ def get_sep24_info():
     }
 
 
-async def _create_interactive_tx(
+def _execute_interactive_tx(
     kind: str,
-    request: Request,
+    payload: dict[str, str],
     auth_subject: str,
     db: Session,
-) -> JSONResponse | dict[str, str]:
-    try:
-        payload = await _parse_payload(request)
-    except ValueError as exc:
-        return JSONResponse(status_code=400, content={"error": str(exc)})
-
+) -> tuple[int, dict[str, str]]:
     asset_code = (payload.get("asset_code") or "").upper()
     if asset_code not in SUPPORTED_ASSETS:
-        return JSONResponse(
-            status_code=400,
-            content={"error": f"Unsupported asset_code: {asset_code or '(missing)'}"},
+        return (
+            400,
+            {"error": f"Unsupported asset_code: {asset_code or '(missing)'}"},
         )
 
     amount_in: Decimal | None = None
@@ -169,9 +171,9 @@ async def _create_interactive_tx(
             select(Quote).where(Quote.id == quote_id, Quote.account == auth_subject)
         ).scalar_one_or_none()
         if quote is None:
-            return JSONResponse(status_code=400, content={"error": "Referenced quote_id not found"})
+            return 400, {"error": "Referenced quote_id not found"}
         if quote.expires_at <= utc_now():
-            return JSONResponse(status_code=400, content={"error": "Referenced quote_id has expired"})
+            return 400, {"error": "Referenced quote_id has expired"}
         amount_in = quote.sell_amount
         amount_out = quote.buy_amount
         amount_fee = quote.fee_total
@@ -179,9 +181,9 @@ async def _create_interactive_tx(
         try:
             parsed_amount = Decimal(payload["amount"])
         except InvalidOperation:
-            return JSONResponse(status_code=400, content={"error": "Invalid decimal amount"})
+            return 400, {"error": "Invalid decimal amount"}
         if parsed_amount <= 0:
-            return JSONResponse(status_code=400, content={"error": "Amount must be greater than zero"})
+            return 400, {"error": "Amount must be greater than zero"}
         amount_in = _q(parsed_amount)
         amount_fee = _q(amount_in * FEE_RATE)
         amount_out = _q(amount_in - amount_fee)
@@ -207,11 +209,63 @@ async def _create_interactive_tx(
     db.refresh(tx)
 
     settings = get_settings()
-    return {
-        "type": "interactive_customer_info_needed",
-        "url": f"http://{settings.anchor_home_domain}/sep24/interactive/{tx.id}",
-        "id": tx.id,
-    }
+    return (
+        200,
+        {
+            "type": "interactive_customer_info_needed",
+            "url": f"http://{settings.anchor_home_domain}/sep24/interactive/{tx.id}",
+            "id": tx.id,
+        },
+    )
+
+
+async def _create_interactive_tx(
+    kind: str,
+    request: Request,
+    auth_subject: str,
+    db: Session,
+) -> JSONResponse | dict[str, str]:
+    try:
+        idempotency_key = validate_idempotency_key(
+            request.headers.get(IDEMPOTENCY_KEY_HEADER)
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    try:
+        payload = await _parse_payload(request)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    fingerprint: str | None = None
+    if idempotency_key is not None:
+        fingerprint = compute_request_fingerprint(payload)
+        cached_response = lookup_idempotent_response(
+            method=request.method,
+            path=request.url.path,
+            subject=auth_subject,
+            idempotency_key=idempotency_key,
+            fingerprint=fingerprint,
+        )
+        if cached_response is not None:
+            return cached_response
+
+    status_code, response_body = _execute_interactive_tx(kind, payload, auth_subject, db)
+
+    if idempotency_key is not None and fingerprint is not None:
+        store_idempotent_response(
+            method=request.method,
+            path=request.url.path,
+            subject=auth_subject,
+            idempotency_key=idempotency_key,
+            fingerprint=fingerprint,
+            status_code=status_code,
+            body=response_body,
+        )
+
+    if status_code != 200:
+        return JSONResponse(status_code=status_code, content=response_body)
+    return response_body
 
 
 @router.post("/transactions/deposit/interactive")

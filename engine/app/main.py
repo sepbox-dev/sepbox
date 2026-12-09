@@ -51,9 +51,9 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_methods=["*"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
         allow_private_network=True,
-        expose_headers=["X-Request-ID", "X-SEPBox-Chaos-Injected"],
+        expose_headers=["X-Request-ID", "X-SEPBox-Chaos-Injected", "X-Idempotency-Replayed"],
     )
     application.add_middleware(RequestTracingMiddleware)
 

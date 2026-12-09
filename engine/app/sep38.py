@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -9,6 +9,13 @@ from sqlalchemy.orm import Session
 
 from app.config import get_anchor_keypair
 from app.db import get_db
+from app.idempotency import (
+    IDEMPOTENCY_KEY_HEADER,
+    compute_request_fingerprint,
+    lookup_idempotent_response,
+    store_idempotent_response,
+    validate_idempotency_key,
+)
 from app.models import Quote
 from app.sep10 import get_authenticated_account
 
@@ -263,19 +270,18 @@ def get_indicative_price(
     }
 
 
-@router.post("/quote", status_code=201)
-def create_firm_quote(
+def _execute_firm_quote(
     body: FirmQuoteRequest,
-    auth_subject: str = Depends(get_authenticated_account),
-    db: Session = Depends(get_db),
-):
+    auth_subject: str,
+    db: Session,
+) -> tuple[int, dict[str, object]]:
     if body.context not in VALID_CONTEXTS:
-        return JSONResponse(status_code=400, content={"error": f"Unsupported context: {body.context}"})
+        return 400, {"error": f"Unsupported context: {body.context}"}
 
     try:
         calc = _compute_quote(body.sell_asset, body.buy_asset, body.sell_amount, body.buy_amount)
     except ValueError as exc:
-        return JSONResponse(status_code=400, content={"error": str(exc)})
+        return 400, {"error": str(exc)}
 
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=DEFAULT_QUOTE_TTL_SECONDS)
@@ -286,14 +292,14 @@ def create_firm_quote(
             if requested_exp.tzinfo is None:
                 requested_exp = requested_exp.replace(tzinfo=timezone.utc)
         except ValueError:
-            return JSONResponse(status_code=400, content={"error": "Invalid ISO-8601 expire_after timestamp"})
+            return 400, {"error": "Invalid ISO-8601 expire_after timestamp"}
 
         if requested_exp <= now:
-            return JSONResponse(status_code=400, content={"error": "expire_after must be in the future"})
+            return 400, {"error": "expire_after must be in the future"}
         if requested_exp > now + timedelta(seconds=MAX_QUOTE_TTL_SECONDS):
-            return JSONResponse(
-                status_code=400,
-                content={"error": "Cannot guarantee quote longer than 3600 seconds"},
+            return (
+                400,
+                {"error": "Cannot guarantee quote longer than 3600 seconds"},
             )
         expires_at = max(expires_at, requested_exp)
 
@@ -314,7 +320,54 @@ def create_firm_quote(
     db.commit()
     db.refresh(quote)
 
-    return _serialize_quote(quote)
+    return 201, _serialize_quote(quote)
+
+
+@router.post("/quote", status_code=201)
+def create_firm_quote(
+    request: Request,
+    body: FirmQuoteRequest,
+    auth_subject: str = Depends(get_authenticated_account),
+    db: Session = Depends(get_db),
+):
+    try:
+        idempotency_key = validate_idempotency_key(
+            request.headers.get(IDEMPOTENCY_KEY_HEADER)
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    fingerprint: str | None = None
+    if idempotency_key is not None:
+        fingerprint = compute_request_fingerprint(
+            body.model_dump(mode="json", exclude_none=True)
+        )
+        cached_response = lookup_idempotent_response(
+            method=request.method,
+            path=request.url.path,
+            subject=auth_subject,
+            idempotency_key=idempotency_key,
+            fingerprint=fingerprint,
+        )
+        if cached_response is not None:
+            return cached_response
+
+    status_code, response_body = _execute_firm_quote(body, auth_subject, db)
+
+    if idempotency_key is not None and fingerprint is not None:
+        store_idempotent_response(
+            method=request.method,
+            path=request.url.path,
+            subject=auth_subject,
+            idempotency_key=idempotency_key,
+            fingerprint=fingerprint,
+            status_code=status_code,
+            body=response_body,
+        )
+
+    if status_code != 201:
+        return JSONResponse(status_code=status_code, content=response_body)
+    return response_body
 
 
 @router.get("/quote/{quote_id}")
