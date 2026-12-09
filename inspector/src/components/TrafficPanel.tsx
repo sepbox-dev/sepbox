@@ -58,6 +58,20 @@ const STATUS_FILTER_OPTIONS = [
   { label: "5xx", value: "5xx" },
 ];
 
+const SEP_QUERY_TO_FILTER: Record<string, string> = {
+  sep24: "/sep24",
+  sep38: "/sep38",
+  sep12: "/sep12",
+  sep10: "/auth",
+};
+
+const FILTER_TO_SEP_QUERY: Record<string, string> = {
+  "/sep24": "sep24",
+  "/sep38": "sep38",
+  "/sep12": "sep12",
+  "/auth": "sep10",
+};
+
 const QUICK_PROBES = [
   { label: "stellar.toml", path: "/.well-known/stellar.toml" },
   { label: "/sep24/info", path: "/sep24/info" },
@@ -104,6 +118,59 @@ export default function TrafficPanel({
   const [statusFilter, setStatusFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [exported, setExported] = useState(false);
+  const [filtersReady, setFiltersReady] = useState(false);
+
+useEffect(() => {
+  const syncFromUrl = () => {
+    const params = new URLSearchParams(window.location.search);
+
+    const sep = params.get("sep");
+    const status = params.get("status");
+
+    setPrefix(SEP_QUERY_TO_FILTER[sep ?? ""] ?? "");
+
+    setStatusFilter(
+      ["2xx", "4xx", "5xx"].includes(status ?? "")
+        ? status!
+        : "all"
+    );
+  };
+
+  syncFromUrl();
+
+  window.addEventListener("popstate", syncFromUrl);
+  setFiltersReady(true);
+
+  return () => {
+    window.removeEventListener("popstate", syncFromUrl);
+  };
+}, []);
+
+useEffect(() => {
+  if (!filtersReady) return;
+
+  const url = new URL(window.location.href);
+
+  const sep = FILTER_TO_SEP_QUERY[prefix];
+
+  if (sep) {
+      url.searchParams.set("sep", sep);
+  } else {
+      url.searchParams.delete("sep");
+  }
+
+  if (statusFilter !== "all") {
+      url.searchParams.set("status", statusFilter);
+  } else {
+    url.searchParams.delete("status");
+  }
+
+  window.history.replaceState(
+    window.history.state,
+    "",
+    `${url.pathname}${url.search}${url.hash}`
+  );
+}, [prefix, statusFilter, filtersReady]);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
