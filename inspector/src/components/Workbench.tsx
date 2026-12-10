@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { X } from "lucide-react";
 import {
   AdminInfo,
   AdminOverview,
+  AdminSummary,
   ChaosSnapshot,
   ProbeResult,
   TrafficEvent,
@@ -16,6 +17,7 @@ import {
   clearTraffic,
   EngineMode,
   fetchAdminInfo,
+  fetchAdminSummary,
   fetchOverview,
   fetchTraffic,
   getEngineMode,
@@ -26,6 +28,7 @@ import {
   subscribeEngineMode,
 } from "../lib/api";
 import {
+  computeSummaryFromTraffic,
   getSandboxAdminInfo,
   getSandboxOverview,
   getSandboxProbeForEvent,
@@ -33,6 +36,7 @@ import {
 } from "../lib/sandbox";
 import { isTextInputEvent } from "../lib/keyboard";
 import Header from "./Header";
+import TelemetryStrip from "./TelemetryStrip";
 import EngineOfflineBanner from "./EngineOfflineBanner";
 import ChaosPanel from "./ChaosPanel";
 import WebhooksPanel from "./WebhooksPanel";
@@ -52,6 +56,7 @@ export default function Workbench() {
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [adminInfo, setAdminInfo] = useState<AdminInfo | null>(null);
   const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [summary, setSummary] = useState<AdminSummary | null>(null);
   const [activeTab, setActiveTab] = useState<"chaos" | "webhooks">("chaos");
 
   // Traffic & Inspector state
@@ -108,18 +113,38 @@ export default function Workbench() {
     }
   }, []);
 
+  const loadSummary = useCallback(async () => {
+    try {
+      const data = await fetchAdminSummary();
+      setSummary(data);
+    } catch {
+      // offline transition handled via subscribeEngineMode
+    }
+  }, []);
+
   useEffect(() => {
     if (engineMode === "connecting") {
-      void Promise.all([loadInfo(), loadOverview(), loadTraffic()]);
+      void Promise.all([
+        loadInfo(),
+        loadOverview(),
+        loadTraffic(),
+        loadSummary(),
+      ]);
       return;
     }
 
     if (engineMode === "live") {
-      void Promise.all([loadInfo(), loadOverview(), loadTraffic()]);
+      void Promise.all([
+        loadInfo(),
+        loadOverview(),
+        loadTraffic(),
+        loadSummary(),
+      ]);
       if (!autoRefresh) return;
       const interval = setInterval(() => {
         void loadOverview();
         void loadTraffic();
+        void loadSummary();
       }, 2500);
       return () => clearInterval(interval);
     }
@@ -130,7 +155,7 @@ export default function Workbench() {
       void probeEngineReachability();
     }, 3000);
     return () => clearInterval(interval);
-  }, [engineMode, autoRefresh, loadInfo, loadOverview, loadTraffic]);
+  }, [engineMode, autoRefresh, loadInfo, loadOverview, loadTraffic, loadSummary]);
 
   const handleRetryConnection = useCallback(async () => {
     setBannerDismissed(false);
@@ -138,12 +163,17 @@ export default function Workbench() {
     try {
       const nextMode = await retryLiveConnection();
       if (nextMode === "live") {
-        await Promise.all([loadInfo(), loadOverview(), loadTraffic()]);
+        await Promise.all([
+          loadInfo(),
+          loadOverview(),
+          loadTraffic(),
+          loadSummary(),
+        ]);
       }
     } finally {
       setRetryingConnection(false);
     }
-  }, [loadInfo, loadOverview, loadTraffic]);
+  }, [loadInfo, loadOverview, loadTraffic, loadSummary]);
 
   const handleEnterPreviewMode = useCallback(() => {
     setPreviewMode(true);
@@ -156,6 +186,7 @@ export default function Workbench() {
     setPreviewMode(false);
     setAdminInfo(null);
     setOverview(null);
+    setSummary(null);
     setEvents([]);
     setSelectedEvent(null);
     setDrawerOpen(false);
@@ -195,6 +226,7 @@ export default function Workbench() {
         } else {
           void loadOverview();
           void loadTraffic();
+          void loadSummary();
         }
       }
     };
@@ -208,6 +240,7 @@ export default function Workbench() {
     handleRetryConnection,
     loadOverview,
     loadTraffic,
+    loadSummary,
   ]);
 
   const engineUrl = getEngineUrl();
@@ -223,6 +256,9 @@ export default function Workbench() {
         chaos: newChaos,
       };
     });
+    if (engineMode === "live") {
+      void loadSummary();
+    }
   };
 
   const handleSelectEvent = useCallback((evt: TrafficEvent) => {
@@ -257,8 +293,9 @@ export default function Workbench() {
       };
       setSelectedEvent(synthEvent);
       setTimeout(() => {
-        loadTraffic();
-        loadOverview();
+        void loadTraffic();
+        void loadOverview();
+        void loadSummary();
       }, 150);
       return res;
     } finally {
@@ -284,7 +321,7 @@ export default function Workbench() {
         }));
         lastRes = res;
       }
-      await Promise.all([loadTraffic(), loadOverview()]);
+      await Promise.all([loadTraffic(), loadOverview(), loadSummary()]);
       if (lastRes) {
         setSelectedEvent({
           id: `probe-${Date.now()}`,
@@ -310,7 +347,7 @@ export default function Workbench() {
       setEvents([]);
       setSelectedEvent(null);
       setDrawerOpen(false);
-      await loadOverview();
+      await Promise.all([loadOverview(), loadSummary()]);
     } catch {
       // ignore
     }
@@ -319,11 +356,18 @@ export default function Workbench() {
   const handleReplaySuccess = useCallback(
     async (result: TrafficReplayResponse) => {
       if (result.replayed_entry_id) {
-        await Promise.all([loadTraffic(), loadOverview()]);
+        await Promise.all([loadTraffic(), loadOverview(), loadSummary()]);
       }
     },
-    [loadTraffic, loadOverview]
+    [loadTraffic, loadOverview, loadSummary]
   );
+
+  const effectiveSummary = useMemo<AdminSummary | null>(() => {
+    if (isPreviewMode) {
+      return computeSummaryFromTraffic(events, overview?.chaos ?? null);
+    }
+    return summary;
+  }, [isPreviewMode, events, overview?.chaos, summary]);
 
   const reqCount = overview?.counts?.buffered_requests ?? events.length;
   const error5xxCount = events.filter((evt) => evt.status_code >= 500).length;
@@ -363,6 +407,9 @@ export default function Workbench() {
           onDismiss={() => setBannerDismissed(true)}
         />
       )}
+
+      {/* 1.75. Compact Sandbox Telemetry Strip */}
+      <TelemetryStrip summary={effectiveSummary} isPreviewMode={isPreviewMode} />
 
       {/* 2. Locked Full-Viewport 3-Pane Workbench */}
       <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)_380px] xl:grid-cols-[340px_minmax(0,1fr)_420px] divide-y lg:divide-y-0 lg:divide-x divide-border-subtle lg:overflow-hidden">

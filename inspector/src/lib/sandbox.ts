@@ -1,6 +1,7 @@
 import {
   AdminInfo,
   AdminOverview,
+  AdminSummary,
   ChaosConfigUpdate,
   ChaosSnapshot,
   HealthResponse,
@@ -31,6 +32,7 @@ const INITIAL_TRAFFIC_EVENTS: TrafficEvent[] = [
     duration_ms: 42.1,
     content_type: "application/json",
     chaos_injected: true,
+    request_body: JSON.stringify({ asset_code: "USDC", amount: "50" }),
   },
   {
     id: "sbx-evt-10",
@@ -55,6 +57,7 @@ const INITIAL_TRAFFIC_EVENTS: TrafficEvent[] = [
     duration_ms: 19.2,
     content_type: "application/json",
     chaos_injected: false,
+    request_body: JSON.stringify({ status: "completed" }),
   },
   {
     id: "sbx-evt-08",
@@ -67,6 +70,11 @@ const INITIAL_TRAFFIC_EVENTS: TrafficEvent[] = [
     duration_ms: 29.7,
     content_type: "application/json",
     chaos_injected: false,
+    request_body: JSON.stringify({
+      asset_code: "USDC",
+      amount: "150000.00",
+      quote_id: SANDBOX_QUOTE_ID,
+    }),
   },
   {
     id: "sbx-evt-07",
@@ -79,6 +87,13 @@ const INITIAL_TRAFFIC_EVENTS: TrafficEvent[] = [
     duration_ms: 21.4,
     content_type: "application/json",
     chaos_injected: false,
+    request_body: JSON.stringify({
+      context: "sep24",
+      sell_asset: "iso4217:NGN",
+      buy_asset:
+        "stellar:USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+      sell_amount: "150000",
+    }),
   },
   {
     id: "sbx-evt-06",
@@ -104,6 +119,11 @@ const INITIAL_TRAFFIC_EVENTS: TrafficEvent[] = [
     duration_ms: 24.1,
     content_type: "application/json",
     chaos_injected: false,
+    request_body: JSON.stringify({
+      first_name: "Ada",
+      last_name: "Okafor",
+      email_address: "ada@example.org",
+    }),
   },
   {
     id: "sbx-evt-04",
@@ -128,6 +148,7 @@ const INITIAL_TRAFFIC_EVENTS: TrafficEvent[] = [
     duration_ms: 14.5,
     content_type: "application/json",
     chaos_injected: false,
+    request_body: JSON.stringify({ transaction: "AAAAAgAAAABn..." }),
   },
   {
     id: "sbx-evt-02",
@@ -309,6 +330,150 @@ export function getSandboxOverview(): AdminOverview {
       stats: { ...sandboxChaos.stats },
     },
   };
+}
+
+function classifyProtocol(path: string): string {
+  const normalized = path.trim().toLowerCase();
+  if (
+    normalized === "/.well-known/stellar.toml" ||
+    normalized.startsWith("/.well-known/")
+  ) {
+    return "sep1";
+  }
+  if (normalized === "/auth" || normalized.startsWith("/auth/")) {
+    return "sep10";
+  }
+  if (normalized === "/sep12" || normalized.startsWith("/sep12/")) {
+    return "sep12";
+  }
+  if (normalized === "/sep24" || normalized.startsWith("/sep24/")) {
+    return "sep24";
+  }
+  if (normalized === "/sep38" || normalized.startsWith("/sep38/")) {
+    return "sep38";
+  }
+  if (normalized === "/admin" || normalized.startsWith("/admin/")) {
+    return "admin";
+  }
+  return "other";
+}
+
+function computePercentile(sortedValues: number[], percentile: number): number {
+  if (sortedValues.length === 0) return 0;
+  if (sortedValues.length === 1) {
+    return Math.round(sortedValues[0] * 100) / 100;
+  }
+  const rank = (percentile / 100) * (sortedValues.length - 1);
+  const lowerIdx = Math.floor(rank);
+  const upperIdx = Math.min(lowerIdx + 1, sortedValues.length - 1);
+  const fraction = rank - lowerIdx;
+  const interpolated =
+    sortedValues[lowerIdx] +
+    fraction * (sortedValues[upperIdx] - sortedValues[lowerIdx]);
+  return Math.round(interpolated * 100) / 100;
+}
+
+export function computeSummaryFromTraffic(
+  events: TrafficEvent[],
+  chaos?: ChaosSnapshot | null,
+  replayedRequests = 0,
+  bufferCapacity = 200
+): AdminSummary {
+  const byProtocol: Record<string, number> = {
+    sep1: 0,
+    sep10: 0,
+    sep12: 0,
+    sep24: 0,
+    sep38: 0,
+    admin: 0,
+    other: 0,
+  };
+  const statusBuckets: Record<string, number> = {
+    "2xx": 0,
+    "4xx": 0,
+    "5xx": 0,
+  };
+  const latencies: number[] = [];
+  const cachedKeySet = new Set<string>();
+  let idempotencyReplayed = 0;
+  let chaosInjectedInBuffer = 0;
+
+  for (const item of events) {
+    const proto = classifyProtocol(item.path);
+    byProtocol[proto] = (byProtocol[proto] ?? 0) + 1;
+
+    if (item.status_code >= 200 && item.status_code < 300) {
+      statusBuckets["2xx"] += 1;
+    } else if (item.status_code >= 400 && item.status_code < 500) {
+      statusBuckets["4xx"] += 1;
+    } else if (item.status_code >= 500 && item.status_code < 600) {
+      statusBuckets["5xx"] += 1;
+    }
+
+    if (Number.isFinite(item.duration_ms)) {
+      latencies.push(item.duration_ms);
+    }
+
+    if (item.idempotency_key && item.status_code < 500) {
+      cachedKeySet.add(`${item.method.toUpperCase()}:${item.path}:${item.idempotency_key}`);
+    }
+    if (item.idempotency_replayed) {
+      idempotencyReplayed += 1;
+    }
+    if (item.chaos_injected) {
+      chaosInjectedInBuffer += 1;
+    }
+  }
+
+  const totalRequests = events.length;
+  const errorCount = statusBuckets["4xx"] + statusBuckets["5xx"];
+  const errorRatePct =
+    totalRequests > 0
+      ? Math.round((errorCount / totalRequests) * 10000) / 100
+      : 0;
+
+  const sortedLatencies = [...latencies].sort((a, b) => a - b);
+  const latencySummary =
+    sortedLatencies.length === 0
+      ? { avg: 0, p50: 0, p95: 0, max: 0 }
+      : {
+          avg:
+            Math.round(
+              (sortedLatencies.reduce((acc, v) => acc + v, 0) /
+                sortedLatencies.length) *
+                100
+            ) / 100,
+          p50: computePercentile(sortedLatencies, 50),
+          p95: computePercentile(sortedLatencies, 95),
+          max: Math.round(sortedLatencies[sortedLatencies.length - 1] * 100) / 100,
+        };
+
+  const chaosState = chaos ?? sandboxChaos;
+
+  return {
+    total_requests: totalRequests,
+    buffer_capacity: bufferCapacity,
+    by_protocol: byProtocol,
+    status_buckets: statusBuckets,
+    error_rate_pct: errorRatePct,
+    latency_ms: latencySummary,
+    idempotency: {
+      cached_keys: cachedKeySet.size,
+      replayed_responses: idempotencyReplayed,
+    },
+    chaos: {
+      enabled: Boolean(chaosState.enabled),
+      target_prefix: chaosState.target_prefix,
+      injected_in_buffer: chaosInjectedInBuffer,
+      injected_errors: chaosState.stats.injected_errors,
+      injected_delays: chaosState.stats.injected_delays,
+    },
+    replayed_requests: replayedRequests,
+  };
+}
+
+export function getSandboxSummary(events?: TrafficEvent[]): AdminSummary {
+  return computeSummaryFromTraffic(events ?? sandboxEvents, sandboxChaos);
 }
 
 export function getSandboxChaos(): ChaosSnapshot {

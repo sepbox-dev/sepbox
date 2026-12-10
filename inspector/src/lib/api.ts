@@ -1,6 +1,7 @@
 import {
   AdminInfo,
   AdminOverview,
+  AdminSummary,
   ChaosConfigUpdate,
   ChaosSnapshot,
   HealthResponse,
@@ -196,6 +197,10 @@ export async function fetchAdminInfo(): Promise<AdminInfo> {
 
 export async function fetchOverview(): Promise<AdminOverview> {
   return requestLive<AdminOverview>("/admin/overview");
+}
+
+export async function fetchAdminSummary(): Promise<AdminSummary> {
+  return requestLive<AdminSummary>("/admin/summary");
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {

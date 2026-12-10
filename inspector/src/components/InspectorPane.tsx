@@ -21,13 +21,13 @@ import {
   TrafficReplayResponse,
 } from "../types";
 import {
-  generateCurl,
   getEngineUrl,
   getIdempotencyKey,
   isIdempotencyReplayed,
   isReplayTrafficPath,
   replayTrafficRequest,
 } from "../lib/api";
+import { buildCurlCommand } from "../lib/curl";
 import { computeLineDiff, normalizeBodyForComparison } from "../lib/diff";
 import { formatTimestampMs, getStatusColorClass } from "../lib/format";
 import { isTextInputEvent } from "../lib/keyboard";
@@ -208,6 +208,7 @@ export default function InspectorPane({
     error: null,
     viewMode: "body",
   });
+  const curlCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const replayCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idempotencyCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
@@ -215,6 +216,9 @@ export default function InspectorPane({
 
   useEffect(() => {
     return () => {
+      if (curlCopyTimerRef.current) {
+        clearTimeout(curlCopyTimerRef.current);
+      }
       if (replayCopyTimerRef.current) {
         clearTimeout(replayCopyTimerRef.current);
       }
@@ -469,14 +473,61 @@ export default function InspectorPane({
 
   const curlCommand = useMemo(() => {
     if (!event && !probeResult) return "";
-    return generateCurl({
-      method: currentMethod,
-      path: currentPath,
-      query: currentQuery,
-      headers: probeResult?.headers,
-      body: probeResult?.body,
-    });
-  }, [event, probeResult, currentMethod, currentPath, currentQuery]);
+    const requestHeaders: Record<string, string> = {};
+    if (event?.request_headers) {
+      Object.assign(requestHeaders, event.request_headers);
+    }
+    if (event?.headers) {
+      for (const [key, value] of Object.entries(event.headers)) {
+        if (
+          !Object.keys(requestHeaders).some(
+            (existing) => existing.toLowerCase() === key.toLowerCase()
+          )
+        ) {
+          requestHeaders[key] = value;
+        }
+      }
+    }
+    if (probeResult?.headers) {
+      for (const [key, value] of Object.entries(probeResult.headers)) {
+        const lower = key.toLowerCase();
+        if (
+          (lower === "authorization" || lower === "idempotency-key") &&
+          !Object.keys(requestHeaders).some(
+            (existing) => existing.toLowerCase() === lower
+          )
+        ) {
+          requestHeaders[key] = value;
+        }
+      }
+    }
+    return buildCurlCommand(
+      {
+        method: currentMethod,
+        path: currentPath,
+        query: currentQuery,
+        request_headers: requestHeaders,
+        content_type:
+          currentMethod !== "GET" &&
+          currentMethod !== "HEAD" &&
+          contentType !== "—"
+            ? contentType
+            : undefined,
+        idempotency_key: idempotencyKey,
+        request_body: event?.request_body,
+      },
+      engineUrl
+    );
+  }, [
+    event,
+    probeResult,
+    currentMethod,
+    currentPath,
+    currentQuery,
+    contentType,
+    idempotencyKey,
+    engineUrl,
+  ]);
 
   const headerEntries = useMemo(() => {
     if (probeResult?.headers && Object.keys(probeResult.headers).length > 0) {
@@ -525,7 +576,12 @@ export default function InspectorPane({
     if (!curlCommand) return;
     navigator.clipboard.writeText(curlCommand);
     setCopiedCurl(true);
-    setTimeout(() => setCopiedCurl(false), 1800);
+    if (curlCopyTimerRef.current) {
+      clearTimeout(curlCopyTimerRef.current);
+    }
+    curlCopyTimerRef.current = setTimeout(() => {
+      setCopiedCurl(false);
+    }, 1500);
   }, [curlCommand]);
 
   useEffect(() => {

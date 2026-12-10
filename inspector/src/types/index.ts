@@ -60,6 +60,38 @@ export interface AdminOverview {
   chaos: ChaosSnapshot;
 }
 
+export interface LatencySummary {
+  avg: number;
+  p50: number;
+  p95: number;
+  max: number;
+}
+
+export interface IdempotencySummary {
+  cached_keys: number;
+  replayed_responses: number;
+}
+
+export interface ChaosSummary {
+  enabled: boolean;
+  target_prefix: string;
+  injected_in_buffer: number;
+  injected_errors: number;
+  injected_delays: number;
+}
+
+export interface AdminSummary {
+  total_requests: number;
+  buffer_capacity: number;
+  by_protocol: Record<string, number>;
+  status_buckets: Record<string, number>;
+  error_rate_pct: number;
+  latency_ms: LatencySummary;
+  idempotency: IdempotencySummary;
+  chaos: ChaosSummary;
+  replayed_requests: number;
+}
+
 export interface TrafficEvent {
   id: string;
   request_id?: string;
@@ -76,6 +108,7 @@ export interface TrafficEvent {
   request_headers?: Record<string, string>;
   response_headers?: Record<string, string>;
   headers?: Record<string, string>;
+  request_body?: string;
   response_body?: string;
 }
 
