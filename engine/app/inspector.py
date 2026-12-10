@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.chaos import get_chaos_config
 from app.config import get_anchor_keypair, get_settings
 from app.db import get_db
+from app.idempotency import get_idempotency_store_size
 from app.models import KycCustomer, Quote, Sep24Transaction, WebhookDelivery, WebhookSubscription
 from app.tracing import get_request_id
 
@@ -51,6 +52,39 @@ _RECURSIVE_REPLAY_RE = re.compile(r"^/admin/traffic(?:/[^/]+)*/replay/?$")
 _lock = threading.Lock()
 _buffer: deque[dict[str, object]] = deque(maxlen=BUFFER_CAPACITY)
 _replay_store: dict[str, dict[str, object]] = {}
+_replayed_entry_ids: set[str] = set()
+
+
+class LatencySummary(BaseModel):
+    avg: float
+    p50: float
+    p95: float
+    max: float
+
+
+class IdempotencySummary(BaseModel):
+    cached_keys: int
+    replayed_responses: int
+
+
+class ChaosSummary(BaseModel):
+    enabled: bool
+    target_prefix: str
+    injected_in_buffer: int
+    injected_errors: int
+    injected_delays: int
+
+
+class AdminSummaryResponse(BaseModel):
+    total_requests: int
+    buffer_capacity: int
+    by_protocol: dict[str, int]
+    status_buckets: dict[str, int]
+    error_rate_pct: float
+    latency_ms: LatencySummary
+    idempotency: IdempotencySummary
+    chaos: ChaosSummary
+    replayed_requests: int
 
 
 class TrafficReplayResponse(BaseModel):
@@ -108,6 +142,58 @@ def validate_replay_path(raw_path: str) -> str:
     return normalized
 
 
+def _as_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    return default
+
+
+def _classify_protocol(path: str) -> str:
+    normalized = path.strip().lower()
+    if normalized == "/.well-known/stellar.toml" or normalized.startswith("/.well-known/"):
+        return "sep1"
+    if normalized == "/auth" or normalized.startswith("/auth/"):
+        return "sep10"
+    if normalized == "/sep12" or normalized.startswith("/sep12/"):
+        return "sep12"
+    if normalized == "/sep24" or normalized.startswith("/sep24/"):
+        return "sep24"
+    if normalized == "/sep38" or normalized.startswith("/sep38/"):
+        return "sep38"
+    if normalized == "/admin" or normalized.startswith("/admin/"):
+        return "admin"
+    return "other"
+
+
+def _compute_percentile(sorted_values: list[float], percentile: float) -> float:
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return round(sorted_values[0], 2)
+    rank = (percentile / 100.0) * (len(sorted_values) - 1)
+    lower_index = int(rank)
+    upper_index = min(lower_index + 1, len(sorted_values) - 1)
+    fraction = rank - lower_index
+    interpolated = sorted_values[lower_index] + fraction * (
+        sorted_values[upper_index] - sorted_values[lower_index]
+    )
+    return round(interpolated, 2)
+
+
+def _compute_latency_summary(latencies: list[float]) -> LatencySummary:
+    if not latencies:
+        return LatencySummary(avg=0.0, p50=0.0, p95=0.0, max=0.0)
+    sorted_values = sorted(latencies)
+    return LatencySummary(
+        avg=round(sum(sorted_values) / len(sorted_values), 2),
+        p50=_compute_percentile(sorted_values, 50.0),
+        p95=_compute_percentile(sorted_values, 95.0),
+        max=round(sorted_values[-1], 2),
+    )
+
+
 def _store_traffic_entry(
     entry: dict[str, object],
     replay_payload: dict[str, object],
@@ -118,6 +204,7 @@ def _store_traffic_entry(
             evicted_id = evicted.get("id")
             if isinstance(evicted_id, str):
                 _replay_store.pop(evicted_id, None)
+                _replayed_entry_ids.discard(evicted_id)
         _buffer.appendleft(entry)
         _replay_store[str(entry["id"])] = replay_payload
 
@@ -195,6 +282,7 @@ def clear_traffic_log():
     with _lock:
         _buffer.clear()
         _replay_store.clear()
+        _replayed_entry_ids.clear()
     return {"status": "cleared", "count": 0}
 
 
@@ -270,6 +358,8 @@ async def replay_traffic_request(request_id: str, request: Request):
             None,
         )
         replayed_entry_id = str(captured_replay["id"]) if captured_replay else None
+        if replayed_entry_id is not None:
+            _replayed_entry_ids.add(replayed_entry_id)
 
     return TrafficReplayResponse(
         original_request_id=str(matched_entry.get("request_id") or entry_id),
@@ -285,6 +375,90 @@ async def replay_traffic_request(request_id: str, request: Request):
         is_json=is_json,
         headers=resp_headers,
         body=parsed_body,
+    )
+
+
+@router.get("/summary", response_model=AdminSummaryResponse)
+def get_admin_summary() -> AdminSummaryResponse:
+    with _lock:
+        items = list(_buffer)
+        replayed_ids = set(_replayed_entry_ids)
+
+    by_protocol: dict[str, int] = {
+        "sep1": 0,
+        "sep10": 0,
+        "sep12": 0,
+        "sep24": 0,
+        "sep38": 0,
+        "admin": 0,
+        "other": 0,
+    }
+    status_buckets: dict[str, int] = {
+        "2xx": 0,
+        "4xx": 0,
+        "5xx": 0,
+    }
+    latencies: list[float] = []
+    idempotency_replayed = 0
+    chaos_injected_in_buffer = 0
+    replayed_requests = 0
+
+    for item in items:
+        protocol = _classify_protocol(str(item.get("path", "")))
+        by_protocol[protocol] += 1
+
+        status_code = item.get("status_code")
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            if 200 <= status_code < 300:
+                status_buckets["2xx"] += 1
+            elif 400 <= status_code < 500:
+                status_buckets["4xx"] += 1
+            elif 500 <= status_code < 600:
+                status_buckets["5xx"] += 1
+
+        duration = item.get("duration_ms")
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+            latencies.append(float(duration))
+
+        if item.get("idempotency_replayed") is True:
+            idempotency_replayed += 1
+
+        if item.get("chaos_injected") is True:
+            chaos_injected_in_buffer += 1
+
+        entry_id = item.get("id")
+        if isinstance(entry_id, str) and entry_id in replayed_ids:
+            replayed_requests += 1
+
+    total_requests = len(items)
+    error_count = status_buckets["4xx"] + status_buckets["5xx"]
+    error_rate_pct = (
+        round((error_count / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
+    )
+
+    chaos_snapshot = get_chaos_config()
+    raw_chaos_stats = chaos_snapshot.get("stats")
+    chaos_stats = raw_chaos_stats if isinstance(raw_chaos_stats, dict) else {}
+
+    return AdminSummaryResponse(
+        total_requests=total_requests,
+        buffer_capacity=BUFFER_CAPACITY,
+        by_protocol=by_protocol,
+        status_buckets=status_buckets,
+        error_rate_pct=error_rate_pct,
+        latency_ms=_compute_latency_summary(latencies),
+        idempotency=IdempotencySummary(
+            cached_keys=get_idempotency_store_size(),
+            replayed_responses=idempotency_replayed,
+        ),
+        chaos=ChaosSummary(
+            enabled=bool(chaos_snapshot.get("enabled", False)),
+            target_prefix=str(chaos_snapshot.get("target_prefix", "/sep")),
+            injected_in_buffer=chaos_injected_in_buffer,
+            injected_errors=_as_int(chaos_stats.get("injected_errors", 0)),
+            injected_delays=_as_int(chaos_stats.get("injected_delays", 0)),
+        ),
+        replayed_requests=replayed_requests,
     )
 
 
