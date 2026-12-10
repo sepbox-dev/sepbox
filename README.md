@@ -76,7 +76,7 @@ npm run dev
 On load, the workbench probes `GET /admin/info` on `NEXT_PUBLIC_ENGINE_URL` (default `http://localhost:8000`). When no local engine is reachable:
 
 - The header displays **`ENGINE OFFLINE`** and shows the dismissible offline quickstart banner with the target engine URL, a copyable `docker compose up --build` command, **`Retry`**, and **`Load Sample SEP Traffic (Preview Mode)`**.
-- Entering **Preview Mode** (**`Preview Data (Engine Offline)`**) loads seeded `SEP-10`, `SEP-24`, and `SEP-38` traffic (plus sample webhook records) so visitors can inspect headers, payloads, decoded SEP-10 JWTs, Stellar entities, and cURL exports without running Docker.
+- Entering **Preview Mode** (**`Preview Data (Engine Offline)`**) loads seeded `SEP-10`, `SEP-24`, and `SEP-38` traffic (plus sample webhook records) and computes live **Telemetry Strip** metrics client-side so visitors can inspect headers, payloads, decoded SEP-10 JWTs, Stellar entities, and one-click **Copy cURL** exports without running Docker.
 - Live-only actions — **Probe**, traffic **Replay**, clearing traffic, **Chaos** rule mutations, and **Webhook** mutations/replay — remain safely disabled with tooltips until a local engine is connected.
 - While offline, the workbench polls engine reachability in the background and automatically exits Preview Mode into **`LIVE ENGINE`** once a local engine starts.
 
@@ -112,7 +112,7 @@ docker compose exec engine python /tmp/demo_flow.py --skip-withdraw
 
 #### Testing with Stellar Demo Wallet
 
-Point a local [Stellar Demo Wallet](https://github.com/stellar/stellar-demo-wallet) instance (e.g. `http://localhost:3001`) at `http://localhost:8000/.well-known/stellar.toml`. SEPBox's `CORSMiddleware` allows `http://localhost:3000`, `http://127.0.0.1:3000`, `http://localhost:3001`, and `https://demo-wallet.stellar.org` by default (configurable via `SEPBOX_CORS_ORIGINS`), and exposes `X-Request-ID` and `X-SEPBox-Chaos-Injected`.
+Point a local [Stellar Demo Wallet](https://github.com/stellar/stellar-demo-wallet) instance (e.g. `http://localhost:3001`) at `http://localhost:8000/.well-known/stellar.toml`. SEPBox's `CORSMiddleware` allows `http://localhost:3000`, `http://127.0.0.1:3000`, `http://localhost:3001`, and `https://demo-wallet.stellar.org` by default (configurable via `SEPBOX_CORS_ORIGINS`), permits `Idempotency-Key` and `X-Request-ID`, and exposes `X-Request-ID`, `X-SEPBox-Chaos-Injected`, and `X-Idempotency-Replayed`.
 
 ---
 
@@ -141,8 +141,10 @@ flowchart LR
 
 Built on a high-density dark workbench system ([`inspector/DESIGN.md`](inspector/DESIGN.md)) using Radix UI primitives, `Geist`, and `JetBrains Mono` (`tabular-nums`):
 
-- **44px Telemetry Header:** `LIVE ENGINE` / `ENGINE OFFLINE` / `Preview Data (Engine Offline)` status badge, inline `REQ` / `5XX` / `CHAOS` telemetry, clickable Soroban Testnet Vault pill (sourced from `GET /admin/info` with Stellar Expert link), `Probe` modal, and `?` shortcuts dialog.
-- **3-Pane Master-Detail Layout:** Flush `40px` sub-headers across the left `Chaos | Webhooks` control bay, center `32px` Vercel-Logs-style traffic stream, and right `Overview | Headers | Body | cURL` inspector with one-click **Replay** and inline **Replay Result** preview (plus Radix `RequestDrawer` on narrower viewports).
+- **44px Telemetry Header & Sandbox Telemetry Strip:** `LIVE ENGINE` / `ENGINE OFFLINE` / `Preview Data (Engine Offline)` status badge, clickable Soroban Testnet Vault pill (sourced from `GET /admin/info` with Stellar Expert link), `Probe` modal, `?` shortcuts dialog, and a compact single-row **Telemetry Strip** (`GET /admin/summary`) surfacing **Requests** (total + SEP protocol breakdown), **Errors** (`error_rate_pct` + `2xx`/`4xx`/`5xx` buckets), **Latency** (`p50 / p95 ms` + `avg`/`max`), **Idempotency** cache hits, and **Replays** — computed client-side in Preview Mode when offline on Vercel.
+- **3-Pane Master-Detail Layout & Power Tools:** Flush `40px` sub-headers across the left `Chaos | Webhooks` control bay, center `32px` Vercel-Logs-style traffic stream, and right `Overview | Headers | Body | cURL` inspector featuring:
+  - **Replay Diff & Latency Delta:** One-click **Replay** displays an inline **Replay Result** panel comparing original vs. replayed status codes, millisecond latency deltas (`+/- ms`), `CHAOS` / `Idempotent Cache Hit` badges, and a **Replayed Body / Diff Lines** toggle with line-level `+` / `-` response diffs.
+  - **One-Click Copy as cURL:** Adjacent **Copy cURL** button (and `c` shortcut) generates a POSIX-safe single-quoted `curl -X <METHOD>` command with resolved URL, sanitized request headers (skipping hop-by-hop/auto headers such as `host`, `content-length`, and `connection`), and `--data-raw '...'` payloads—available in both Live Mode and Preview Mode with a 1.5s `Copied` confirmation.
 - **Keyboard-First Navigation:** `j` / `k` to step through requests, `/` to focus search, `c` to copy cURL, `r` to refresh, `P` to pause/resume polling, `Esc` to clear selection, and `?` for shortcuts.
 
 ### Protocol & Control Plane Matrix
@@ -152,20 +154,28 @@ Built on a high-density dark workbench system ([`inspector/DESIGN.md`](inspector
 | **SEP-1 Discovery** | `GET /.well-known/stellar.toml` | Dynamically serves network passphrase, anchor Ed25519 signing key, CORS header, and `USDC` / `XLM` asset metadata. |
 | **SEP-10 Web Auth** | `GET /auth`, `POST /auth` | Real `stellar-sdk` challenge XDR generation, client Ed25519 signature verification, memo support, JSON & form-encoded submission, and HS256 JWT issuance. |
 | **SEP-12 KYC** | `GET / PUT /sep12/customer`, `DELETE /sep12/customer/{account}` | JWT-scoped customer profiles persisted in PostgreSQL (`NEEDS_INFO` -> `ACCEPTED`) with cross-account isolation. |
-| **SEP-38 FX Quotes** | `GET /sep38/info`, `/prices`, `/price`, `POST / GET /sep38/quote` | Fixed-precision `Decimal` math (7 Stellar decimal places, zero float drift) across `USD`, `NGN`, `USDC`, and `XLM` with expiring firm quotes. |
-| **SEP-24 Interactive** | `GET /sep24/info`, `POST /sep24/transactions/{deposit,withdraw}/interactive`, `GET /transaction(s)`, `POST /transactions/{id}/advance` | Deterministic deposit and withdrawal state machines protected by PostgreSQL `SELECT ... FOR UPDATE` row locking and linked `SEP-38` quotes. |
+| **SEP-38 FX Quotes** | `GET /sep38/info`, `/prices`, `/price`, `POST / GET /sep38/quote` | Fixed-precision `Decimal` math (7 Stellar decimal places, zero float drift) across `USD`, `NGN`, `USDC`, and `XLM` with expiring firm quotes and `Idempotency-Key` retry protection. |
+| **SEP-24 Interactive** | `GET /sep24/info`, `POST /sep24/transactions/{deposit,withdraw}/interactive`, `GET /transaction(s)`, `POST /transactions/{id}/advance` | Deterministic deposit and withdrawal state machines protected by PostgreSQL `SELECT ... FOR UPDATE` row locking, linked `SEP-38` quotes, and `Idempotency-Key` deduplication. |
 | **Chaos Engine** | `GET / PUT /admin/chaos`, `POST /admin/chaos/reset` | Inject configurable latency, HTTP status failures (`429`/`500`/`502`/`503`/`504`), or truncated JSON on any route prefix while keeping `/health`, `/ready`, and `/admin/*` protected. |
 | **Signed Webhooks** | `GET / POST / DELETE /admin/webhooks`, `GET /deliveries`, `POST /deliveries/{id}/replay` | Dispatches `sep24.transaction.updated` events signed with timestamped `X-SEPBox-Signature: t=...,v1=<hmac_sha256>`, persisted to PostgreSQL with one-click replay. |
-| **Telemetry & Replay** | `GET /health`, `GET /ready`, `GET /admin/info`, `GET / DELETE /admin/traffic`, `POST /admin/traffic/{request_id}/replay`, `GET /admin/overview` | Readiness probe, Soroban vault/SEP metadata, 200-request traffic ring buffer, safe in-process request replay, and aggregate anchor counters. |
+| **Telemetry & Replay** | `GET /health`, `GET /ready`, `GET /admin/info`, `GET /admin/summary`, `GET / DELETE /admin/traffic`, `POST /admin/traffic/{request_id}/replay`, `GET /admin/overview` | Readiness probe, Soroban vault/SEP metadata, read-only traffic/latency/idempotency summary telemetry, 200-request ring buffer, safe in-process request replay, and aggregate anchor counters. |
 
-### Traffic Request Replay
+### Idempotency-Key Safety
 
-The anchor engine exposes `POST /admin/traffic/{request_id}/replay` to re-run any request captured in the 200-entry traffic ring buffer (matched by `X-Request-ID` or traffic entry `id`; returns `404` if missing or evicted):
+Write endpoints (`POST /sep24/transactions/deposit/interactive`, `POST /sep24/transactions/withdraw/interactive`, and `POST /sep38/quote`) accept an optional `Idempotency-Key` header (up to 255 characters; blank values and control characters return `400`):
 
-- **In-Process Execution & Chaos Integration:** Replays the captured HTTP method, path, query string, safe headers, and body (up to 64 KiB) internally via `httpx.ASGITransport` with `follow_redirects=False` and a fresh UUID `X-Request-ID`. Replayed requests flow through the full middleware stack—including active **Chaos** rules (latency, HTTP status faults, or `corrupt_json`)—and appear as new entries in the traffic stream.
+- **Scoped Deduplication & Cache Hits:** Keys are scoped by `(method, path, authenticated account, Idempotency-Key)` and paired with a canonical SHA-256 fingerprint of the JSON request body. Retrying the same key and payload returns the cached status code and JSON body with `X-Idempotency-Replayed: true` without creating duplicate transactions or quotes.
+- **Payload Mismatch Protection:** Reusing the same `Idempotency-Key` with a modified payload returns `409 Conflict` (`{"error": "Idempotency-Key already used with a different request payload"}`).
+- **Chaos 5xx Recovery:** Responses with status `>= 500` (such as Chaos-injected `503` outages) are intentionally never cached, allowing clients retrying with the same `Idempotency-Key` to succeed cleanly once the fault clears.
+
+### Traffic Request Replay & Live Summary Telemetry
+
+The anchor engine exposes `POST /admin/traffic/{request_id}/replay` and read-only `GET /admin/summary` alongside the 200-entry traffic ring buffer:
+
+- **In-Process Execution & Chaos Integration:** Replays any captured request (matched by `X-Request-ID` or traffic entry `id`; returns `404` if missing or evicted) internally via `httpx.ASGITransport` with `follow_redirects=False` and a fresh UUID `X-Request-ID`. Replayed requests flow through the full middleware stack—including active **Chaos** rules (latency, HTTP status faults, or `corrupt_json`)—and appear as new entries in the traffic stream.
 - **Safety Guardrails:** Rejects external/absolute URLs (any scheme/host, protocol-relative `//`, backslashes, or control characters), blocks recursive replay of `/admin/traffic/*/replay` (including normalized and URL-decoded path traversal attempts), limits methods to `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`, and strips hop-by-hop and prior correlation headers (`Host`, `Content-Length`, `Connection`, `Transfer-Encoding`, `X-Request-ID`, `X-SEPBox-Chaos-Injected`).
-- **Response Payload:** Returns `original_request_id`, `original_entry_id`, `replayed_request_id`, `replayed_entry_id`, `method`, `path`, `query`, `status_code`, `duration_ms`, `chaos_injected`, `is_json`, `headers`, and `body`.
-- **Inspector Workbench UI:** Click **Replay** in the Inspector detail pane header to trigger a replay and view the inline **Replay Result** (status code, latency, `CHAOS` badge, and copyable response body). Disabled when offline/in Preview Mode or on recursive replay paths.
+- **Replay Diff & Latency Delta:** Returns `original_request_id`, `original_entry_id`, `replayed_request_id`, `replayed_entry_id`, `method`, `path`, `query`, `status_code`, `duration_ms`, `chaos_injected`, `is_json`, `headers`, and `body`. In the Inspector pane, clicking **Replay** surfaces status transitions, millisecond latency deltas, `CHAOS` / `Idempotent Cache Hit` badges, and a **Replayed Body / Diff Lines** toggle (disabled when offline/in Preview Mode or on recursive replay paths).
+- **Live Sandbox Summary (`GET /admin/summary`):** Computes zero-side-effect telemetry directly from the captured buffer, idempotency store, and chaos state—returning `total_requests`, `buffer_capacity`, `by_protocol` (`sep1`, `sep10`, `sep12`, `sep24`, `sep38`, `admin`, `other`), `status_buckets` (`2xx`, `4xx`, `5xx`), `error_rate_pct`, `latency_ms` (`avg`, `p50`, `p95`, `max`), `idempotency` (`cached_keys`, `replayed_responses`), `chaos`, and `replayed_requests`. Powers the Inspector's **Telemetry Strip** (with client-side fallback computation in Preview Mode).
 
 ### Soroban `anchor_vault` Smart Contract
 
@@ -201,10 +211,11 @@ npm run typecheck && npm run build
 
 - **Anchor Engine (`engine/tests/`):**
   - End-to-end SEP lifecycle & chaos recovery (`test_sep_lifecycle.py`): full `SEP-1` -> `SEP-10` -> `SEP-12` -> `SEP-38` -> `SEP-24` deposit and withdrawal flows, cross-account isolation, route-scoped `503` and `corrupt_json` chaos injection/reset recovery, and SEP-10 JWT auth guardrails across protected SEP-12/SEP-24 endpoints.
-  - Traffic capture & replay (`test_inspector.py`, `test_traffic_replay.py`): ring-buffer telemetry, `GET`/`POST` replay with JSON bodies and auth headers, active chaos fault injection and recovery during replay, SSRF/recursive-replay path rejection, and hop-by-hop header stripping.
+  - Idempotency-Key safety (`test_idempotency.py`): SEP-24 deposit/withdrawal and SEP-38 quote deduplication with `X-Idempotency-Replayed: true`, `409 Conflict` payload-mismatch detection, per-account and per-path isolation, non-caching of `5xx` Chaos faults with post-reset recovery, key validation/TTL expiry, and CORS exposure.
+  - Traffic capture, replay & summary telemetry (`test_inspector.py`, `test_traffic_replay.py`, `test_admin_summary.py`): ring-buffer telemetry, `GET`/`POST` replay with JSON bodies and auth headers, active chaos fault injection and recovery during replay, SSRF/recursive-replay path rejection, hop-by-hop header stripping, and `GET /admin/summary` empty-state zeroing, protocol counts, status buckets, error rate, latency percentiles (`avg`/`p50`/`p95`/`max`), idempotency cache/hit metrics, and replay accounting.
   - Protocol unit/integration suites and HMAC-SHA256 webhook signing/replay tests executed against PostgreSQL 16 after `alembic upgrade head`.
 - **Soroban `anchor_vault` (`contracts/anchor_vault/src/test.rs`):**
-  - Accounting, safety, and authorization unit tests covering initialization/reinitialization guards, uninitialized-vault rejection, `tx_id` idempotency (including cross-kind deposit/withdrawal collisions), invalid amount/fee rejection without state mutation, insufficient-liquidity preservation of totals and `tx_id`, multi-step accounting invariants across funding/deposits/withdrawals/fee sweeps, emergency pause/unpause semantics, and strict role-based auth enforcement (admin-only pause, fee sweep, and operator rotation; active-operator-only deposit settlement revoking previous operators).
+  - Accounting, safety, event-emission, and authorization unit tests covering initialization/reinitialization guards, uninitialized-vault rejection, `tx_id` idempotency (including cross-kind deposit/withdrawal collisions), invalid amount/fee rejection without state mutation, insufficient-liquidity preservation of totals and `tx_id`, lifecycle `vault/*` contract events (and zero events on rejected calls), zero-fee & single-stroop rounding boundaries, high-value `i128` stroop precision, three-user interleaved isolation with midstream fee sweeps, zero-accrued / post-sweep `withdraw_fees` boundaries, emergency pause/unpause semantics, and strict role-based auth enforcement.
 - **Inspector Workbench (`inspector/`):**
   - Strict TypeScript typechecking (`npm run typecheck`) and Next.js production build verification (`npm run build`).
 
