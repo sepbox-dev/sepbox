@@ -1074,3 +1074,318 @@ fn test_rejected_calls_do_not_emit_vault_events() {
     ));
     assert_no_vault_events(&env, &vault_id);
 }
+
+#[test]
+fn test_zero_fee_and_single_stroop_rounding_boundaries() {
+    let (env, admin, _, user, token_id, vault_id) = setup_env();
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+    let token_client = TokenClient::new(&env, &token_id);
+
+    let initial_vault_fund = 1_000_i128;
+    let initial_user_balance = 100_i128;
+    sac_admin.mint(&admin, &initial_vault_fund);
+    sac_admin.mint(&user, &initial_user_balance);
+    client.fund_vault(&admin, &initial_vault_fund);
+
+    // 1. Minimal 1-stroop deposit at 0 bps (zero fee, full net payout)
+    let tx1 = BytesN::from_array(&env, &[101_u8; 32]);
+    let rec1 = client.settle_deposit(&tx1, &user, &1_i128, &0_i128);
+    assert_eq!((rec1.kind, rec1.amount, rec1.fee), (SettlementKind::Deposit, 1, 0));
+    assert_eq!(client.get_accrued_fees(), 0);
+    assert_eq!(token_client.balance(&user), 101);
+    assert_eq!(token_client.balance(&vault_id), 999);
+
+    // 2. Small stroop deposit where 50 bps integer division truncates fee to 0 stroops
+    let small_gross = 99_i128;
+    let small_fee = (small_gross * 50_i128) / 10_000_i128;
+    let small_net = small_gross - small_fee;
+    assert_eq!(small_fee, 0);
+    assert_eq!(small_net, 99);
+
+    let tx2 = BytesN::from_array(&env, &[102_u8; 32]);
+    let rec2 = client.settle_deposit(&tx2, &user, &small_net, &small_fee);
+    assert_eq!((rec2.amount, rec2.fee), (99, 0));
+    assert_eq!(client.get_accrued_fees(), 0);
+    assert_eq!(token_client.balance(&user), 200);
+    assert_eq!(token_client.balance(&vault_id), 900);
+
+    // 3. Small stroop deposit where 50 bps truncates cleanly to 1 stroop
+    let unit_gross = 201_i128;
+    let unit_fee = (unit_gross * 50_i128) / 10_000_i128;
+    let unit_net = unit_gross - unit_fee;
+    assert_eq!(unit_fee, 1);
+    assert_eq!(unit_net, 200);
+
+    let tx3 = BytesN::from_array(&env, &[103_u8; 32]);
+    let rec3 = client.settle_deposit(&tx3, &user, &unit_net, &unit_fee);
+    assert_eq!((rec3.amount, rec3.fee), (200, 1));
+    assert_eq!(client.get_accrued_fees(), 1);
+    assert_eq!(token_client.balance(&user), 400);
+    assert_eq!(token_client.balance(&vault_id), 700);
+
+    // 4. Single-stroop withdrawal at 0 fee and exact max legal withdrawal fee boundary (fee == amount - 1)
+    let tx4 = BytesN::from_array(&env, &[104_u8; 32]);
+    let rec4 = client.record_withdrawal(&tx4, &user, &1_i128, &0_i128);
+    assert_eq!((rec4.kind, rec4.amount, rec4.fee), (SettlementKind::Withdrawal, 1, 0));
+
+    let tx5 = BytesN::from_array(&env, &[105_u8; 32]);
+    let rec5 = client.record_withdrawal(&tx5, &user, &2_i128, &1_i128);
+    assert_eq!((rec5.kind, rec5.amount, rec5.fee), (SettlementKind::Withdrawal, 2, 1));
+
+    // Verify exact vault reserve invariant and total supply conservation to the single stroop
+    let stats = client.get_stats();
+    assert_eq!(stats.total_deposits, 300);
+    assert_eq!(stats.total_withdrawals, 3);
+    assert_eq!(stats.total_fees, 2);
+    assert_eq!(client.get_accrued_fees(), 2);
+    assert_eq!(stats.vault_balance, 703);
+    assert_eq!(
+        initial_vault_fund - stats.total_deposits + stats.total_withdrawals,
+        stats.vault_balance
+    );
+    assert_eq!(token_client.balance(&user), 397);
+    assert_eq!(
+        token_client.balance(&vault_id) + token_client.balance(&user),
+        initial_vault_fund + initial_user_balance
+    );
+}
+
+#[test]
+fn test_high_value_i128_stroop_precision_without_drift() {
+    let (env, admin, _, user, token_id, vault_id) = setup_env();
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+    let token_client = TokenClient::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+
+    // Multi-million-unit 7-decimal stroop balances with non-trivial fractional digits
+    let initial_fund = 50_000_000_0000000_i128;
+    let user_initial = 12_345_678_9012345_i128;
+    sac_admin.mint(&admin, &initial_fund);
+    sac_admin.mint(&user, &user_initial);
+    assert_eq!(client.fund_vault(&admin, &initial_fund), initial_fund);
+
+    // 15,432,109.8765432 gross deposit at 25 bps (integer truncation in stroops)
+    let dep_gross = 15_432_109_8765432_i128;
+    let dep_fee = (dep_gross * 25_i128) / 10_000_i128;
+    let dep_net = dep_gross - dep_fee;
+    assert_eq!(dep_fee, 38_580_2746913_i128);
+    assert_eq!(dep_net, 15_393_529_6018519_i128);
+
+    let tx_dep = BytesN::from_array(&env, &[111_u8; 32]);
+    let dep_rec = client.settle_deposit(&tx_dep, &user, &dep_net, &dep_fee);
+    assert_eq!(dep_rec.amount, dep_net);
+    assert_eq!(dep_rec.fee, dep_fee);
+
+    // 12,345,678.9012345 withdrawal at 35 bps
+    let wd_amount = user_initial;
+    let wd_fee = (wd_amount * 35_i128) / 10_000_i128;
+    assert_eq!(wd_fee, 43_209_8761543_i128);
+
+    let tx_wd = BytesN::from_array(&env, &[112_u8; 32]);
+    let wd_rec = client.record_withdrawal(&tx_wd, &user, &wd_amount, &wd_fee);
+    assert_eq!(wd_rec.amount, wd_amount);
+    assert_eq!(wd_rec.fee, wd_fee);
+
+    let expected_total_fees = 81_790_1508456_i128;
+    assert_eq!(dep_fee + wd_fee, expected_total_fees);
+    assert_eq!(client.get_accrued_fees(), expected_total_fees);
+
+    // Full fee sweep to treasury
+    let remaining = client.withdraw_fees(&treasury, &expected_total_fees);
+    assert_eq!(remaining, 0);
+    assert_eq!(client.get_accrued_fees(), 0);
+
+    let expected_vault_balance = initial_fund - dep_net + wd_amount - expected_total_fees;
+    let stats = client.get_stats();
+    assert_eq!(stats.vault_balance, expected_vault_balance);
+    assert_eq!(stats.total_deposits, dep_net);
+    assert_eq!(stats.total_withdrawals, wd_amount);
+    assert_eq!(stats.total_fees, expected_total_fees);
+
+    // Exact per-account balances and full token supply conservation
+    assert_eq!(token_client.balance(&admin), 0);
+    assert_eq!(token_client.balance(&user), dep_net);
+    assert_eq!(token_client.balance(&treasury), expected_total_fees);
+    assert_eq!(token_client.balance(&vault_id), expected_vault_balance);
+    assert_eq!(
+        token_client.balance(&vault_id)
+            + token_client.balance(&user)
+            + token_client.balance(&treasury),
+        initial_fund + user_initial
+    );
+}
+
+#[test]
+fn test_three_user_interleaved_isolation_with_midstream_fee_sweep() {
+    let (env, admin, _, user_a, token_id, vault_id) = setup_env();
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+    let token_client = TokenClient::new(&env, &token_id);
+
+    let user_b = Address::generate(&env);
+    let user_c = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let funded_total = 1_000_0000000_i128;
+    let init_a = 100_0000000_i128;
+    let init_b = 250_0000000_i128;
+    let init_c = 175_5000000_i128;
+    let total_supply = funded_total + init_a + init_b + init_c;
+
+    sac_admin.mint(&admin, &funded_total);
+    sac_admin.mint(&user_a, &init_a);
+    sac_admin.mint(&user_b, &init_b);
+    sac_admin.mint(&user_c, &init_c);
+    client.fund_vault(&admin, &funded_total);
+
+    // Interleaved round 1 across all three users
+    let tx1 = BytesN::from_array(&env, &[121_u8; 32]);
+    let tx2 = BytesN::from_array(&env, &[122_u8; 32]);
+    let tx3 = BytesN::from_array(&env, &[123_u8; 32]);
+    client.settle_deposit(&tx1, &user_a, &120_0000000, &1_2000000);
+    client.record_withdrawal(&tx2, &user_b, &75_0000000, &7500000);
+    client.settle_deposit(&tx3, &user_c, &310_2500000, &3_1025000);
+
+    assert_eq!(token_client.balance(&user_a), 220_0000000);
+    assert_eq!(token_client.balance(&user_b), 175_0000000);
+    assert_eq!(token_client.balance(&user_c), 485_7500000);
+    assert_eq!(token_client.balance(&vault_id), 644_7500000);
+    assert_eq!(client.get_accrued_fees(), 5_0525000);
+
+    // Midstream admin partial fee sweep must leave every user balance untouched
+    let remaining_mid = client.withdraw_fees(&treasury, &2_0525000);
+    assert_eq!(remaining_mid, 3_0000000);
+    assert_eq!(token_client.balance(&treasury), 2_0525000);
+    assert_eq!(token_client.balance(&vault_id), 642_6975000);
+    assert_eq!(token_client.balance(&user_a), 220_0000000);
+    assert_eq!(token_client.balance(&user_b), 175_0000000);
+    assert_eq!(token_client.balance(&user_c), 485_7500000);
+
+    // Interleaved round 2 across all three users
+    let tx4 = BytesN::from_array(&env, &[124_u8; 32]);
+    let tx5 = BytesN::from_array(&env, &[125_u8; 32]);
+    let tx6 = BytesN::from_array(&env, &[126_u8; 32]);
+    client.record_withdrawal(&tx4, &user_a, &90_0000000, &4500000);
+    client.settle_deposit(&tx5, &user_b, &60_1234567, &3006172);
+    client.record_withdrawal(&tx6, &user_c, &150_5000000, &1_5050000);
+
+    assert_eq!(client.get_accrued_fees(), 5_2556172);
+    assert_eq!(token_client.balance(&vault_id), 823_0740433);
+
+    // Final sweep clears remaining accrued fees cleanly
+    let remaining_end = client.withdraw_fees(&treasury, &5_2556172);
+    assert_eq!(remaining_end, 0);
+    assert_eq!(client.get_accrued_fees(), 0);
+
+    let swept_total = 7_3081172_i128;
+    let stats = client.get_stats();
+    assert_eq!(stats.total_deposits, 490_3734567);
+    assert_eq!(stats.total_withdrawals, 315_5000000);
+    assert_eq!(stats.total_fees, swept_total);
+    assert_eq!(stats.vault_balance, 817_8184261);
+    assert_eq!(
+        funded_total - stats.total_deposits + stats.total_withdrawals - swept_total,
+        stats.vault_balance
+    );
+
+    // Per-user isolation and global supply conservation to the single stroop
+    assert_eq!(token_client.balance(&admin), 0);
+    assert_eq!(token_client.balance(&user_a), 130_0000000);
+    assert_eq!(token_client.balance(&user_b), 235_1234567);
+    assert_eq!(token_client.balance(&user_c), 335_2500000);
+    assert_eq!(token_client.balance(&treasury), swept_total);
+    assert_eq!(token_client.balance(&vault_id), 817_8184261);
+    assert_eq!(
+        token_client.balance(&user_a)
+            + token_client.balance(&user_b)
+            + token_client.balance(&user_c)
+            + token_client.balance(&treasury)
+            + token_client.balance(&vault_id),
+        total_supply
+    );
+
+    // Verify each persisted settlement record attributes to the exact expected user
+    assert_eq!(client.get_settlement(&tx1).expect("tx1").account, user_a);
+    assert_eq!(client.get_settlement(&tx2).expect("tx2").account, user_b);
+    assert_eq!(client.get_settlement(&tx3).expect("tx3").account, user_c);
+    assert_eq!(client.get_settlement(&tx4).expect("tx4").account, user_a);
+    assert_eq!(client.get_settlement(&tx5).expect("tx5").account, user_b);
+    assert_eq!(client.get_settlement(&tx6).expect("tx6").account, user_c);
+}
+
+#[test]
+fn test_withdraw_fees_boundary_when_zero_accrued_and_after_full_sweep() {
+    let (env, admin, _, user, token_id, vault_id) = setup_env();
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+    let token_client = TokenClient::new(&env, &token_id);
+    let treasury = Address::generate(&env);
+
+    sac_admin.mint(&admin, &500_0000000);
+    sac_admin.mint(&user, &50_0000000);
+    client.fund_vault(&admin, &500_0000000);
+
+    // Zero-fee deposit leaves 400 tokens of vault reserves and 0 accrued fees
+    let tx1 = BytesN::from_array(&env, &[131_u8; 32]);
+    client.settle_deposit(&tx1, &user, &100_0000000, &0);
+    assert_eq!(client.get_accrued_fees(), 0);
+    assert_eq!(token_client.balance(&vault_id), 400_0000000);
+
+    // Sweeping 0 or 1 stroop when accrued fees are 0 must fail without touching reserves
+    assert!(matches!(
+        client.try_withdraw_fees(&treasury, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert!(matches!(
+        client.try_withdraw_fees(&treasury, &1),
+        Err(Ok(VaultError::InsufficientLiquidity))
+    ));
+    assert_eq!(token_client.balance(&vault_id), 400_0000000);
+    assert_eq!(token_client.balance(&treasury), 0);
+
+    // Accrue 2.5 tokens of fees and sweep them in full
+    let tx2 = BytesN::from_array(&env, &[132_u8; 32]);
+    client.settle_deposit(&tx2, &user, &50_0000000, &2_5000000);
+    assert_eq!(client.get_accrued_fees(), 2_5000000);
+    assert_eq!(client.withdraw_fees(&treasury, &2_5000000), 0);
+    assert_eq!(client.get_accrued_fees(), 0);
+    assert_eq!(token_client.balance(&vault_id), 347_5000000);
+    assert_eq!(token_client.balance(&treasury), 2_5000000);
+
+    // Immediately after a full sweep, both 0 and 1-stroop sweeps are rejected and reserves hold
+    assert!(matches!(
+        client.try_withdraw_fees(&treasury, &0),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert!(matches!(
+        client.try_withdraw_fees(&treasury, &1),
+        Err(Ok(VaultError::InsufficientLiquidity))
+    ));
+    assert_eq!(token_client.balance(&vault_id), 347_5000000);
+    assert_eq!(token_client.balance(&treasury), 2_5000000);
+    assert_eq!(client.get_stats().total_fees, 2_5000000);
+
+    // Subsequent fee accrual only makes the newly accrued delta sweepable
+    let tx3 = BytesN::from_array(&env, &[133_u8; 32]);
+    client.record_withdrawal(&tx3, &user, &10_0000000, &1_0000000);
+    assert_eq!(client.get_accrued_fees(), 1_0000000);
+    assert_eq!(client.get_stats().total_fees, 3_5000000);
+
+    assert!(matches!(
+        client.try_withdraw_fees(&treasury, &1_0000001),
+        Err(Ok(VaultError::InsufficientLiquidity))
+    ));
+    assert_eq!(client.withdraw_fees(&treasury, &1_0000000), 0);
+    assert_eq!(client.get_accrued_fees(), 0);
+    assert_eq!(token_client.balance(&vault_id), 356_5000000);
+    assert_eq!(token_client.balance(&treasury), 3_5000000);
+    assert_eq!(token_client.balance(&user), 190_0000000);
+    assert_eq!(
+        token_client.balance(&vault_id)
+            + token_client.balance(&user)
+            + token_client.balance(&treasury),
+        550_0000000
+    );
+}
