@@ -1389,3 +1389,563 @@ fn test_withdraw_fees_boundary_when_zero_accrued_and_after_full_sweep() {
         550_0000000
     );
 }
+
+struct Xorshift64 {
+    state: u64,
+}
+
+impl Xorshift64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn range_usize(&mut self, upper: usize) -> usize {
+        (self.next_u64() % (upper as u64)) as usize
+    }
+
+    fn range_i128(&mut self, min: i128, max_inclusive: i128) -> i128 {
+        if max_inclusive <= min {
+            return min;
+        }
+        let span = (max_inclusive - min) as u128 + 1;
+        let offset = (self.next_u64() as u128) % span;
+        min + (offset as i128)
+    }
+}
+
+struct ShadowVaultModel {
+    vault_balance: i128,
+    total_funded: i128,
+    total_deposits: i128,
+    total_withdrawals: i128,
+    total_fees: i128,
+    withdrawn_fees: i128,
+    paused: bool,
+    active_operator_idx: usize,
+    user_balances: [i128; 4],
+    treasury_balance: i128,
+    total_supply: i128,
+}
+
+impl ShadowVaultModel {
+    fn new(initial_vault_fund: i128, user_balances: [i128; 4]) -> Self {
+        let user_sum =
+            user_balances[0] + user_balances[1] + user_balances[2] + user_balances[3];
+        Self {
+            vault_balance: initial_vault_fund,
+            total_funded: initial_vault_fund,
+            total_deposits: 0,
+            total_withdrawals: 0,
+            total_fees: 0,
+            withdrawn_fees: 0,
+            paused: false,
+            active_operator_idx: 0,
+            user_balances,
+            treasury_balance: 0,
+            total_supply: initial_vault_fund + user_sum,
+        }
+    }
+
+    fn accrued_fees(&self) -> i128 {
+        self.total_fees - self.withdrawn_fees
+    }
+}
+
+fn make_tx_id(env: &Env, seed_tag: u64, step: u64) -> BytesN<32> {
+    let mut bytes = [0_u8; 32];
+    bytes[0..8].copy_from_slice(&seed_tag.to_le_bytes());
+    bytes[8..16].copy_from_slice(&step.to_le_bytes());
+    BytesN::from_array(env, &bytes)
+}
+
+fn assert_ledger_invariants(
+    env: &Env,
+    client: &AnchorVaultContractClient,
+    token_client: &TokenClient,
+    vault_id: &Address,
+    admin: &Address,
+    treasury: &Address,
+    users: &[Address; 4],
+    operators: &[Address; 3],
+    shadow: &ShadowVaultModel,
+    step: u64,
+) {
+    let stats = client.get_stats();
+    let live_vault_balance = token_client.balance(vault_id);
+
+    assert_eq!(
+        live_vault_balance, shadow.vault_balance,
+        "step {step}: SAC vault balance mismatch"
+    );
+    assert_eq!(
+        stats.vault_balance, shadow.vault_balance,
+        "step {step}: stats.vault_balance mismatch"
+    );
+    assert_eq!(
+        stats.total_deposits, shadow.total_deposits,
+        "step {step}: stats.total_deposits mismatch"
+    );
+    assert_eq!(
+        stats.total_withdrawals, shadow.total_withdrawals,
+        "step {step}: stats.total_withdrawals mismatch"
+    );
+    assert_eq!(
+        stats.total_fees, shadow.total_fees,
+        "step {step}: stats.total_fees mismatch"
+    );
+    assert_eq!(
+        client.get_accrued_fees(),
+        shadow.accrued_fees(),
+        "step {step}: get_accrued_fees mismatch"
+    );
+    assert_eq!(
+        shadow.total_funded - stats.total_deposits + stats.total_withdrawals
+            - shadow.withdrawn_fees,
+        stats.vault_balance,
+        "step {step}: reserve conservation identity violated"
+    );
+    assert_eq!(
+        stats.paused, shadow.paused,
+        "step {step}: stats.paused mismatch"
+    );
+
+    let stored_operator = env.as_contract(vault_id, || {
+        env.storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::Operator)
+            .expect("operator must exist in instance storage")
+    });
+    assert_eq!(
+        stored_operator, operators[shadow.active_operator_idx],
+        "step {step}: stored operator mismatch"
+    );
+
+    let mut sum_users = 0_i128;
+    for idx in 0..4 {
+        let live_bal = token_client.balance(&users[idx]);
+        assert_eq!(
+            live_bal, shadow.user_balances[idx],
+            "step {step}: user {idx} balance mismatch"
+        );
+        sum_users += live_bal;
+    }
+
+    let live_treasury = token_client.balance(treasury);
+    let live_admin = token_client.balance(admin);
+    assert_eq!(
+        live_treasury, shadow.treasury_balance,
+        "step {step}: treasury balance mismatch"
+    );
+    assert_eq!(live_admin, 0, "step {step}: admin residual balance mismatch");
+    assert_eq!(
+        live_vault_balance + sum_users + live_treasury + live_admin,
+        shadow.total_supply,
+        "step {step}: global stroop supply conservation mismatch"
+    );
+}
+
+#[test]
+fn test_deterministic_state_machine_accounting_invariants() {
+    let (env, admin, initial_operator, user_0, token_id, vault_id) = setup_env();
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+    let token_client = TokenClient::new(&env, &token_id);
+
+    let users = [
+        user_0,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let operators = [
+        initial_operator,
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let treasury = Address::generate(&env);
+
+    let initial_vault_fund = 1_200_0000000_i128;
+    let initial_user_balances = [
+        300_0000000_i128,
+        450_0000000_i128,
+        225_5000000_i128,
+        610_1234567_i128,
+    ];
+
+    sac_admin.mint(&admin, &initial_vault_fund);
+    client.fund_vault(&admin, &initial_vault_fund);
+    for idx in 0..4 {
+        sac_admin.mint(&users[idx], &initial_user_balances[idx]);
+    }
+
+    let mut shadow = ShadowVaultModel::new(initial_vault_fund, initial_user_balances);
+    assert_ledger_invariants(
+        &env,
+        &client,
+        &token_client,
+        &vault_id,
+        &admin,
+        &treasury,
+        &users,
+        &operators,
+        &shadow,
+        0,
+    );
+
+    let seed = 0xA11C_E5E9_B04D_0001_u64;
+    let mut rng = Xorshift64::new(seed);
+    let bps_table = [0_i128, 10, 25, 35, 50, 100];
+
+    let mut deposits_executed = 0_u32;
+    let mut withdrawals_executed = 0_u32;
+    let mut fundings_executed = 0_u32;
+    let mut fee_sweeps_executed = 0_u32;
+    let mut operator_rotations_executed = 0_u32;
+    let mut pause_toggles_executed = 0_u32;
+
+    for step in 1..=80_u64 {
+        let roll = rng.range_usize(100);
+
+        if shadow.paused {
+            if roll < 50 {
+                client.set_paused(&false);
+                shadow.paused = false;
+                pause_toggles_executed += 1;
+            } else if roll < 75 {
+                let top_up = rng.range_i128(5_0000000, 180_0000000);
+                sac_admin.mint(&admin, &top_up);
+                let updated = client.fund_vault(&admin, &top_up);
+                shadow.vault_balance += top_up;
+                shadow.total_funded += top_up;
+                shadow.total_supply += top_up;
+                assert_eq!(updated, shadow.vault_balance);
+                fundings_executed += 1;
+            } else if roll < 90 && shadow.accrued_fees() > 0 && shadow.vault_balance > 0 {
+                let max_sweep = core::cmp::min(shadow.accrued_fees(), shadow.vault_balance);
+                let sweep = if rng.range_usize(2) == 0 {
+                    max_sweep
+                } else {
+                    rng.range_i128(1, max_sweep)
+                };
+                let remaining = client.withdraw_fees(&treasury, &sweep);
+                shadow.vault_balance -= sweep;
+                shadow.treasury_balance += sweep;
+                shadow.withdrawn_fees += sweep;
+                assert_eq!(remaining, shadow.accrued_fees());
+                fee_sweeps_executed += 1;
+            } else {
+                let next_idx =
+                    (shadow.active_operator_idx + 1 + rng.range_usize(operators.len() - 1))
+                        % operators.len();
+                client.set_operator(&operators[next_idx]);
+                shadow.active_operator_idx = next_idx;
+                operator_rotations_executed += 1;
+            }
+        } else if roll < 34 && shadow.vault_balance >= 1_000 {
+            let user_idx = rng.range_usize(4);
+            let max_gross = core::cmp::min(shadow.vault_balance, 160_0000000);
+            let gross = rng.range_i128(1_000, max_gross);
+            let bps = bps_table[rng.range_usize(bps_table.len())];
+            let fee = (gross * bps) / 10_000_i128;
+            let net = gross - fee;
+            let tx_id = make_tx_id(&env, seed, step);
+
+            let record = client.settle_deposit(&tx_id, &users[user_idx], &net, &fee);
+            assert!(
+                env.auths()
+                    .iter()
+                    .any(|(addr, _)| addr == &operators[shadow.active_operator_idx]),
+                "step {step}: active operator must authorize settle_deposit"
+            );
+            assert_eq!(record.kind, SettlementKind::Deposit);
+            assert_eq!(record.account, users[user_idx]);
+            assert_eq!(record.amount, net);
+            assert_eq!(record.fee, fee);
+            assert_eq!(client.get_settlement(&tx_id), Some(record));
+
+            shadow.vault_balance -= net;
+            shadow.user_balances[user_idx] += net;
+            shadow.total_deposits += net;
+            shadow.total_fees += fee;
+            deposits_executed += 1;
+        } else if roll < 64
+            && shadow.vault_balance >= 1_000
+            && shadow.user_balances.iter().any(|&bal| bal >= 1_000)
+        {
+            let start = rng.range_usize(4);
+            let user_idx = (0..4)
+                .map(|offset| (start + offset) % 4)
+                .find(|&idx| shadow.user_balances[idx] >= 1_000)
+                .expect("at least one user has >= 1000 stroops");
+            let liquidity_cap = core::cmp::min(shadow.user_balances[user_idx], shadow.vault_balance);
+            let max_wd = core::cmp::min(liquidity_cap, 120_0000000);
+            let amount = rng.range_i128(1_000, max_wd);
+            let bps = bps_table[rng.range_usize(bps_table.len())];
+            let fee = (amount * bps) / 10_000_i128;
+            let tx_id = make_tx_id(&env, seed, step);
+
+            let record = client.record_withdrawal(&tx_id, &users[user_idx], &amount, &fee);
+            assert_eq!(record.kind, SettlementKind::Withdrawal);
+            assert_eq!(record.account, users[user_idx]);
+            assert_eq!(record.amount, amount);
+            assert_eq!(record.fee, fee);
+            assert_eq!(client.get_settlement(&tx_id), Some(record));
+
+            shadow.user_balances[user_idx] -= amount;
+            shadow.vault_balance += amount;
+            shadow.total_withdrawals += amount;
+            shadow.total_fees += fee;
+            withdrawals_executed += 1;
+        } else if roll < 78 && shadow.accrued_fees() > 0 && shadow.vault_balance > 0 {
+            let max_sweep = core::cmp::min(shadow.accrued_fees(), shadow.vault_balance);
+            let sweep = if rng.range_usize(2) == 0 {
+                max_sweep
+            } else {
+                rng.range_i128(1, max_sweep)
+            };
+            let remaining = client.withdraw_fees(&treasury, &sweep);
+            shadow.vault_balance -= sweep;
+            shadow.treasury_balance += sweep;
+            shadow.withdrawn_fees += sweep;
+            assert_eq!(remaining, shadow.accrued_fees());
+            fee_sweeps_executed += 1;
+        } else if roll < 88 {
+            let top_up = rng.range_i128(10_0000000, 220_0000000);
+            sac_admin.mint(&admin, &top_up);
+            let updated = client.fund_vault(&admin, &top_up);
+            shadow.vault_balance += top_up;
+            shadow.total_funded += top_up;
+            shadow.total_supply += top_up;
+            assert_eq!(updated, shadow.vault_balance);
+            fundings_executed += 1;
+        } else if roll < 94 {
+            let next_idx =
+                (shadow.active_operator_idx + 1 + rng.range_usize(operators.len() - 1))
+                    % operators.len();
+            client.set_operator(&operators[next_idx]);
+            shadow.active_operator_idx = next_idx;
+            operator_rotations_executed += 1;
+        } else {
+            client.set_paused(&true);
+            shadow.paused = true;
+            pause_toggles_executed += 1;
+        }
+
+        assert_ledger_invariants(
+            &env,
+            &client,
+            &token_client,
+            &vault_id,
+            &admin,
+            &treasury,
+            &users,
+            &operators,
+            &shadow,
+            step,
+        );
+    }
+
+    assert!(deposits_executed > 0, "expected deposit settlements");
+    assert!(withdrawals_executed > 0, "expected recorded withdrawals");
+    assert!(fundings_executed > 0, "expected vault top-ups");
+    assert!(fee_sweeps_executed > 0, "expected fee sweeps");
+    assert!(operator_rotations_executed > 0, "expected operator rotations");
+    assert!(pause_toggles_executed > 0, "expected pause/unpause toggles");
+}
+
+#[test]
+fn test_deterministic_high_churn_fee_sweep_cycles_zero_rounding_drift() {
+    let (env, admin, initial_operator, user_0, token_id, vault_id) = setup_env();
+    let client = AnchorVaultContractClient::new(&env, &vault_id);
+    let sac_admin = StellarAssetClient::new(&env, &token_id);
+    let token_client = TokenClient::new(&env, &token_id);
+
+    let users = [
+        user_0,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let operators = [
+        initial_operator,
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let treasury = Address::generate(&env);
+
+    let initial_vault_fund = 900_0000000_i128;
+    let initial_user_balances = [
+        200_0000000_i128,
+        200_0000000_i128,
+        200_0000000_i128,
+        200_0000000_i128,
+    ];
+
+    sac_admin.mint(&admin, &initial_vault_fund);
+    client.fund_vault(&admin, &initial_vault_fund);
+    for idx in 0..4 {
+        sac_admin.mint(&users[idx], &initial_user_balances[idx]);
+    }
+
+    let mut shadow = ShadowVaultModel::new(initial_vault_fund, initial_user_balances);
+    let seed = 0x5EED_CAFE_BEEF_2026_u64;
+    let mut rng = Xorshift64::new(seed);
+    let odd_bps_table = [7_i128, 13, 29, 37, 53, 89];
+    let mut step = 0_u64;
+
+    for cycle in 0..24_u64 {
+        let user_idx = (cycle as usize + rng.range_usize(4)) % 4;
+
+        // 1. Odd-stroop deposit settlement
+        if shadow.vault_balance < 50_0000000 {
+            let top_up = 250_0000000_i128;
+            sac_admin.mint(&admin, &top_up);
+            client.fund_vault(&admin, &top_up);
+            shadow.vault_balance += top_up;
+            shadow.total_funded += top_up;
+            shadow.total_supply += top_up;
+        }
+        step += 1;
+        let dep_gross = rng.range_i128(1_111_111, core::cmp::min(shadow.vault_balance, 45_777_777));
+        let dep_bps = odd_bps_table[rng.range_usize(odd_bps_table.len())];
+        let dep_fee = (dep_gross * dep_bps) / 10_000_i128;
+        let dep_net = dep_gross - dep_fee;
+        let tx_dep = make_tx_id(&env, seed, step);
+        client.settle_deposit(&tx_dep, &users[user_idx], &dep_net, &dep_fee);
+        shadow.vault_balance -= dep_net;
+        shadow.user_balances[user_idx] += dep_net;
+        shadow.total_deposits += dep_net;
+        shadow.total_fees += dep_fee;
+        assert_ledger_invariants(
+            &env,
+            &client,
+            &token_client,
+            &vault_id,
+            &admin,
+            &treasury,
+            &users,
+            &operators,
+            &shadow,
+            step,
+        );
+
+        // 2. Partial or full user withdrawal bounded by user balance and vault liquidity
+        let wd_cap = core::cmp::min(shadow.user_balances[user_idx], shadow.vault_balance);
+        if wd_cap >= 1_000 {
+            step += 1;
+            let wd_amount = if cycle % 4 == 3 {
+                core::cmp::min(wd_cap, 35_0000000)
+            } else {
+                rng.range_i128(1_000, core::cmp::min(wd_cap, 27_654_321))
+            };
+            let wd_bps = odd_bps_table[rng.range_usize(odd_bps_table.len())];
+            let wd_fee = (wd_amount * wd_bps) / 10_000_i128;
+            let tx_wd = make_tx_id(&env, seed, step);
+            client.record_withdrawal(&tx_wd, &users[user_idx], &wd_amount, &wd_fee);
+            shadow.user_balances[user_idx] -= wd_amount;
+            shadow.vault_balance += wd_amount;
+            shadow.total_withdrawals += wd_amount;
+            shadow.total_fees += wd_fee;
+            assert_ledger_invariants(
+                &env,
+                &client,
+                &token_client,
+                &vault_id,
+                &admin,
+                &treasury,
+                &users,
+                &operators,
+                &shadow,
+                step,
+            );
+        }
+
+        // 3. Alternating partial and full fee sweeps
+        let max_sweep = core::cmp::min(shadow.accrued_fees(), shadow.vault_balance);
+        if max_sweep > 0 {
+            step += 1;
+            let sweep = if cycle % 2 == 0 {
+                let partial = (max_sweep * 61_i128) / 100_i128;
+                if partial > 0 { partial } else { max_sweep }
+            } else {
+                max_sweep
+            };
+            let remaining = client.withdraw_fees(&treasury, &sweep);
+            shadow.vault_balance -= sweep;
+            shadow.treasury_balance += sweep;
+            shadow.withdrawn_fees += sweep;
+            assert_eq!(remaining, shadow.accrued_fees());
+            assert_ledger_invariants(
+                &env,
+                &client,
+                &token_client,
+                &vault_id,
+                &admin,
+                &treasury,
+                &users,
+                &operators,
+                &shadow,
+                step,
+            );
+        }
+
+        // 4. Periodic operator rotation to strictly distinct address
+        if cycle % 5 == 4 {
+            step += 1;
+            let next_idx = (shadow.active_operator_idx + 1) % operators.len();
+            client.set_operator(&operators[next_idx]);
+            shadow.active_operator_idx = next_idx;
+            assert_ledger_invariants(
+                &env,
+                &client,
+                &token_client,
+                &vault_id,
+                &admin,
+                &treasury,
+                &users,
+                &operators,
+                &shadow,
+                step,
+            );
+        }
+    }
+
+    // Final full fee sweep clears any residual accrued fees with zero rounding drift
+    let final_accrued = shadow.accrued_fees();
+    if final_accrued > 0 {
+        step += 1;
+        let remaining = client.withdraw_fees(&treasury, &final_accrued);
+        assert_eq!(remaining, 0);
+        shadow.vault_balance -= final_accrued;
+        shadow.treasury_balance += final_accrued;
+        shadow.withdrawn_fees += final_accrued;
+        assert_ledger_invariants(
+            &env,
+            &client,
+            &token_client,
+            &vault_id,
+            &admin,
+            &treasury,
+            &users,
+            &operators,
+            &shadow,
+            step,
+        );
+    }
+
+    let final_stats = client.get_stats();
+    assert_eq!(client.get_accrued_fees(), 0);
+    assert_eq!(final_stats.total_fees, shadow.withdrawn_fees);
+    assert_eq!(token_client.balance(&treasury), final_stats.total_fees);
+}
