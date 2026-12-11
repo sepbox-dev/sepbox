@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { Check, Copy, ExternalLink, Terminal } from "lucide-react";
-import { AdminInfo } from "../types";
+import { Check, Copy, ExternalLink, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
+import { AdminInfo, ComplianceReport } from "../types";
 import { EngineMode } from "../lib/api";
 import { cn } from "../lib/cn";
 import { SepboxCubeMark } from "./Icons";
@@ -16,6 +16,9 @@ interface HeaderProps {
   reqCount: number;
   error5xxCount: number;
   chaosArmed: boolean;
+  complianceOpen?: boolean;
+  complianceReport?: ComplianceReport | null;
+  onToggleCompliance?: () => void;
   onOpenProbe: () => void;
   onOpenShortcuts: () => void;
   onRetryConnection?: () => void;
@@ -29,6 +32,9 @@ export default function Header({
   reqCount,
   error5xxCount,
   chaosArmed,
+  complianceOpen = false,
+  complianceReport = null,
+  onToggleCompliance,
   onOpenProbe,
   onOpenShortcuts,
   onRetryConnection,
@@ -244,6 +250,54 @@ export default function Header({
                 </a>
               )}
             </div>
+          )}
+
+          {onToggleCompliance && (
+            <button
+              type="button"
+              onClick={onToggleCompliance}
+              aria-pressed={complianceOpen}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-[4px] border px-2.5 font-sans text-xs font-medium transition-colors cursor-pointer",
+                complianceOpen
+                  ? "border-accent/60 bg-accent/15 text-text-primary"
+                  : "border-border-subtle bg-panel text-text-primary hover:border-border-strong hover:bg-elevated"
+              )}
+            >
+              {complianceReport?.overall_status === "fail" ? (
+                <ShieldAlert
+                  className="h-3.5 w-3.5 text-status-5xx"
+                  strokeWidth={1.75}
+                />
+              ) : (
+                <ShieldCheck
+                  className={cn(
+                    "h-3.5 w-3.5",
+                    complianceReport?.overall_status === "warn"
+                      ? "text-status-4xx"
+                      : complianceReport?.overall_status === "pass"
+                      ? "text-status-2xx"
+                      : "text-accent"
+                  )}
+                  strokeWidth={1.75}
+                />
+              )}
+              <span>Audit</span>
+              {complianceReport && (
+                <span
+                  className={cn(
+                    "mono-data rounded-[3px] border px-1 py-px text-[10px] font-semibold uppercase leading-none",
+                    complianceReport.overall_status === "pass"
+                      ? "border-status-2xx/40 bg-status-2xx/10 text-status-2xx"
+                      : complianceReport.overall_status === "warn"
+                      ? "border-status-4xx/40 bg-status-4xx/10 text-status-4xx"
+                      : "border-status-5xx/40 bg-status-5xx/10 text-status-5xx"
+                  )}
+                >
+                  {complianceReport.overall_status}
+                </span>
+              )}
+            </button>
           )}
 
           {probeDisabled ? (

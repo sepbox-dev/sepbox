@@ -181,3 +181,28 @@ export interface HealthResponse {
   stellar_network: string;
   anchor_signing_public_key: string;
 }
+
+export type ComplianceStatus = "pass" | "warn" | "fail";
+
+export interface ComplianceCheck {
+  id: string;
+  sep: string;
+  title: string;
+  status: ComplianceStatus;
+  latency_ms: number;
+  detail: string;
+  spec_ref: string;
+}
+
+export interface ComplianceReport {
+  overall_status: ComplianceStatus;
+  score_pct: number;
+  passed: number;
+  warned: number;
+  failed: number;
+  total_checks: number;
+  duration_ms: number;
+  chaos_active: boolean;
+  checked_at: string;
+  checks: ComplianceCheck[];
+}

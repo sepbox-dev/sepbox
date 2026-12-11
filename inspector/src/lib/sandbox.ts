@@ -4,6 +4,9 @@ import {
   AdminSummary,
   ChaosConfigUpdate,
   ChaosSnapshot,
+  ComplianceCheck,
+  ComplianceReport,
+  ComplianceStatus,
   HealthResponse,
   ProbeResult,
   TrafficEvent,
@@ -965,5 +968,245 @@ export function getSandboxProbeForEvent(
     timestamp: event.timestamp,
     contentType,
     chaosInjected: event.chaos_injected,
+  };
+}
+
+function roundMs(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function jitterLatency(baseMs: number, chaosDelayMs = 0): number {
+  const jitter = (Math.random() - 0.5) * 0.8;
+  return roundMs(Math.max(0.2, baseMs + jitter + chaosDelayMs));
+}
+
+interface SandboxProbeSpec {
+  id: string;
+  sep: string;
+  title: string;
+  specRef: string;
+  probePaths: string[];
+  baseLatencyMs: number;
+  passDetail: string;
+  formatHttpFail: (status: number) => string;
+  formatCorruptFail: () => string;
+  expectsJson: boolean;
+}
+
+const SANDBOX_COMPLIANCE_PROBES: SandboxProbeSpec[] = [
+  {
+    id: "sep1_stellar_toml",
+    sep: "SEP-1",
+    title: "SEP-1 stellar.toml Discovery",
+    specRef: "SEP-0001",
+    probePaths: ["/.well-known/stellar.toml"],
+    baseLatencyMs: 2.3,
+    passDetail:
+      "Valid TOML with Ed25519 SIGNING_KEY, all 6 core keys, and 2 currencies",
+    formatHttpFail: (status) => `Expected HTTP 200, received ${status}`,
+    formatCorruptFail: () =>
+      "Invalid TOML syntax: Unexpected character in stellar.toml response",
+    expectsJson: false,
+  },
+  {
+    id: "sep10_challenge_issuance",
+    sep: "SEP-10",
+    title: "SEP-10 Challenge Transaction Issuance",
+    specRef: "SEP-0010",
+    probePaths: ["/auth"],
+    baseLatencyMs: 4.9,
+    passDetail:
+      "Issued valid sequence-0 SEP-10 challenge XDR with network_passphrase",
+    formatHttpFail: (status) =>
+      `Expected HTTP 200 from GET /auth, received ${status}`,
+    formatCorruptFail: () =>
+      "Response is not valid JSON: Expecting value: line 1 column 1 (char 0)",
+    expectsJson: true,
+  },
+  {
+    id: "sep10_invalid_account_rejection",
+    sep: "SEP-10",
+    title: "SEP-10 Malformed Account Rejection",
+    specRef: "SEP-0010",
+    probePaths: ["/auth"],
+    baseLatencyMs: 3.1,
+    passDetail:
+      "Malformed account ID rejected with HTTP 400 and JSON error payload",
+    formatHttpFail: (status) =>
+      `Expected HTTP 400 for malformed account, received ${status}`,
+    formatCorruptFail: () =>
+      "Expected JSON error body on HTTP 400: Expecting value: line 1 column 1",
+    expectsJson: true,
+  },
+  {
+    id: "sep10_protected_writes",
+    sep: "SEP-10",
+    title: "Protected SEP-24/SEP-38 Auth Enforcement",
+    specRef: "SEP-0010",
+    probePaths: ["/sep24/transactions/deposit/interactive", "/sep38/quote"],
+    baseLatencyMs: 6.4,
+    passDetail:
+      "Unauthenticated writes rejected (SEP-24 HTTP 401, SEP-38 HTTP 401)",
+    formatHttpFail: (status) =>
+      `Expected 401/403 without JWT; got SEP-24=${status}, SEP-38=${status}`,
+    formatCorruptFail: () =>
+      "Protected endpoint returned corrupted payload under active chaos",
+    expectsJson: true,
+  },
+  {
+    id: "sep24_info_capabilities",
+    sep: "SEP-24",
+    title: "SEP-24 Transfer Server /info",
+    specRef: "SEP-0024",
+    probePaths: ["/sep24/info"],
+    baseLatencyMs: 2.8,
+    passDetail:
+      "2 deposit and 1 withdraw assets enabled with valid min/max bounds",
+    formatHttpFail: (status) =>
+      `Expected HTTP 200 from GET /sep24/info, received ${status}`,
+    formatCorruptFail: () =>
+      "Response is not valid JSON: Expecting value: line 1 column 1 (char 0)",
+    expectsJson: true,
+  },
+  {
+    id: "sep38_info_assets",
+    sep: "SEP-38",
+    title: "SEP-38 Quote Server /info Assets",
+    specRef: "SEP-0038",
+    probePaths: ["/sep38/info"],
+    baseLatencyMs: 2.6,
+    passDetail: "Declared 2 valid stellar:/iso4217: quote assets",
+    formatHttpFail: (status) =>
+      `Expected HTTP 200 from GET /sep38/info, received ${status}`,
+    formatCorruptFail: () =>
+      "Response is not valid JSON: Expecting value: line 1 column 1 (char 0)",
+    expectsJson: true,
+  },
+  {
+    id: "sep38_prices_quotes",
+    sep: "SEP-38",
+    title: "SEP-38 Indicative Pricing /prices",
+    specRef: "SEP-0038",
+    probePaths: ["/sep38/prices", "/sep38/prices"],
+    baseLatencyMs: 5.5,
+    passDetail:
+      "Verified positive prices across 2 buy and 2 sell quote pairs consistent with /sep38/info",
+    formatHttpFail: (status) =>
+      `Expected HTTP 200 on sell/buy /sep38/prices; received sell=${status}, buy=${status}`,
+    formatCorruptFail: () =>
+      "Malformed JSON in /sep38/prices response: Expecting value: line 1 column 1",
+    expectsJson: true,
+  },
+];
+
+export function getSandboxComplianceReport(
+  chaosOverride?: ChaosSnapshot | null
+): ComplianceReport {
+  const chaosState = chaosOverride ?? sandboxChaos;
+  const chaosEnabled = Boolean(chaosState.enabled);
+  const checks: ComplianceCheck[] = [];
+  let affectedProbes = 0;
+
+  for (const spec of SANDBOX_COMPLIANCE_PROBES) {
+    const matchedPaths = chaosEnabled
+      ? spec.probePaths.filter(
+          (p) =>
+            p.startsWith(chaosState.target_prefix) &&
+            !p.startsWith("/admin/") &&
+            p !== "/health"
+        )
+      : [];
+    const probeAffected = matchedPaths.length > 0;
+    if (probeAffected) {
+      affectedProbes += 1;
+    }
+
+    const addedDelayMs = probeAffected
+      ? chaosState.latency_ms * matchedPaths.length
+      : 0;
+    const latencyMs = jitterLatency(spec.baseLatencyMs, addedDelayMs);
+
+    let status: ComplianceStatus = "pass";
+    let detail = spec.passDetail;
+
+    if (probeAffected) {
+      const triggeredError =
+        chaosState.error_rate > 0 &&
+        (chaosState.error_rate >= 1 || Math.random() < chaosState.error_rate);
+      if (triggeredError) {
+        status = "fail";
+        detail = spec.formatHttpFail(chaosState.error_status);
+      } else if (chaosState.corrupt_json && spec.expectsJson) {
+        status = "fail";
+        detail = spec.formatCorruptFail();
+      }
+    }
+
+    checks.push({
+      id: spec.id,
+      sep: spec.sep,
+      title: spec.title,
+      status,
+      latency_ms: latencyMs,
+      detail,
+      spec_ref: spec.specRef,
+    });
+  }
+
+  checks.push({
+    id: "ops_idempotency_readiness",
+    sep: "OPS",
+    title: "Idempotency-Key Protection Readiness",
+    status: "pass",
+    latency_ms: jitterLatency(0.35),
+    detail:
+      "Idempotency-Key deduplication active on SEP-24/SEP-38 writes (1/1000 cached keys, TTL 86400s)",
+    spec_ref: "SEPBox-Ops",
+  });
+
+  checks.push({
+    id: "ops_chaos_state",
+    sep: "OPS",
+    title: "Chaos Fault Injection State",
+    status: chaosEnabled ? "warn" : "pass",
+    latency_ms: jitterLatency(0.25),
+    detail: chaosEnabled
+      ? `Chaos active on '${chaosState.target_prefix}' (error_rate=${chaosState.error_rate}, status=${chaosState.error_status}, latency_ms=${chaosState.latency_ms}, corrupt_json=${chaosState.corrupt_json}; ${affectedProbes} compliance probe(s) affected)`
+      : "Chaos fault injector disabled; all probes ran against clean anchor behavior",
+    spec_ref: "SEPBox-Ops",
+  });
+
+  const passed = checks.filter((c) => c.status === "pass").length;
+  const warned = checks.filter((c) => c.status === "warn").length;
+  const failed = checks.filter((c) => c.status === "fail").length;
+  const totalChecks = checks.length;
+
+  let overallStatus: ComplianceStatus = "pass";
+  if (failed > 0) {
+    overallStatus = "fail";
+  } else if (warned > 0) {
+    overallStatus = "warn";
+  }
+
+  const scorePct =
+    totalChecks > 0
+      ? Math.round(((passed + 0.5 * warned) / totalChecks) * 10000) / 100
+      : 0;
+
+  const durationMs = roundMs(
+    checks.reduce((sum, item) => sum + item.latency_ms, 0) + 1.8
+  );
+
+  return {
+    overall_status: overallStatus,
+    score_pct: scorePct,
+    passed,
+    warned,
+    failed,
+    total_checks: totalChecks,
+    duration_ms: durationMs,
+    chaos_active: chaosEnabled,
+    checked_at: new Date().toISOString(),
+    checks,
   };
 }

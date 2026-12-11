@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { X } from "lucide-react";
@@ -9,6 +9,7 @@ import {
   AdminOverview,
   AdminSummary,
   ChaosSnapshot,
+  ComplianceReport,
   ProbeResult,
   TrafficEvent,
   TrafficReplayResponse,
@@ -16,8 +17,10 @@ import {
 import {
   clearTraffic,
   EngineMode,
+  EngineOfflineError,
   fetchAdminInfo,
   fetchAdminSummary,
+  fetchComplianceReport,
   fetchOverview,
   fetchTraffic,
   getEngineMode,
@@ -30,6 +33,7 @@ import {
 import {
   computeSummaryFromTraffic,
   getSandboxAdminInfo,
+  getSandboxComplianceReport,
   getSandboxOverview,
   getSandboxProbeForEvent,
   getSandboxTraffic,
@@ -40,6 +44,7 @@ import TelemetryStrip from "./TelemetryStrip";
 import EngineOfflineBanner from "./EngineOfflineBanner";
 import ChaosPanel from "./ChaosPanel";
 import WebhooksPanel from "./WebhooksPanel";
+import CompliancePanel from "./CompliancePanel";
 import TrafficPanel from "./TrafficPanel";
 import InspectorPane from "./InspectorPane";
 import ProbeModal from "./ProbeModal";
@@ -72,6 +77,25 @@ export default function Workbench() {
   const [probeModalOpen, setProbeModalOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
+  // SEP Compliance Audit state
+  const [complianceOpen, setComplianceOpen] = useState(false);
+  const [complianceReport, setComplianceReport] =
+    useState<ComplianceReport | null>(null);
+  const [complianceRunning, setComplianceRunning] = useState(false);
+  const [complianceError, setComplianceError] = useState<string | null>(null);
+  const complianceAutoRanRef = useRef(false);
+  const previewAuditTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+
+  useEffect(() => {
+    return () => {
+      if (previewAuditTimerRef.current) {
+        clearTimeout(previewAuditTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     return subscribeEngineMode((mode) => {
       setEngineMode(mode);
@@ -82,6 +106,9 @@ export default function Workbench() {
           prev && prev.id.startsWith("sbx-") ? null : prev
         );
         setProbeCache({});
+        setComplianceReport(null);
+        setComplianceError(null);
+        complianceAutoRanRef.current = false;
       }
     });
   }, []);
@@ -191,6 +218,9 @@ export default function Workbench() {
     setSelectedEvent(null);
     setDrawerOpen(false);
     setProbeCache({});
+    setComplianceReport(null);
+    setComplianceError(null);
+    complianceAutoRanRef.current = false;
   }, []);
 
   // Global keyboard shortcuts (P pause/resume, R refresh, Esc deselect, ? shortcuts)
@@ -247,6 +277,69 @@ export default function Workbench() {
   const chaosArmed = Boolean(overview?.chaos?.enabled);
   const isOffline = engineMode === "offline";
   const isPreviewMode = isOffline && previewMode;
+
+  const handleRunComplianceAudit = useCallback(async () => {
+    if (isPreviewMode) {
+      if (previewAuditTimerRef.current) {
+        clearTimeout(previewAuditTimerRef.current);
+      }
+      setComplianceRunning(true);
+      setComplianceError(null);
+      previewAuditTimerRef.current = setTimeout(() => {
+        previewAuditTimerRef.current = null;
+        setComplianceReport(
+          getSandboxComplianceReport(overview?.chaos ?? null)
+        );
+        setComplianceRunning(false);
+      }, 140);
+      return;
+    }
+
+    if (isOffline) {
+      return;
+    }
+
+    setComplianceRunning(true);
+    setComplianceError(null);
+    try {
+      const report = await fetchComplianceReport();
+      setComplianceReport(report);
+      void Promise.all([loadOverview(), loadTraffic(), loadSummary()]);
+    } catch (err: unknown) {
+      if (err instanceof EngineOfflineError) {
+        setComplianceError(null);
+      } else {
+        setComplianceError(
+          err instanceof Error
+            ? err.message
+            : "Failed to run compliance audit."
+        );
+      }
+    } finally {
+      setComplianceRunning(false);
+    }
+  }, [
+    isPreviewMode,
+    isOffline,
+    overview?.chaos,
+    loadOverview,
+    loadTraffic,
+    loadSummary,
+  ]);
+
+  useEffect(() => {
+    if (!complianceOpen) {
+      complianceAutoRanRef.current = false;
+      return;
+    }
+    if (complianceAutoRanRef.current) {
+      return;
+    }
+    if (engineMode === "live" || isPreviewMode) {
+      complianceAutoRanRef.current = true;
+      void handleRunComplianceAudit();
+    }
+  }, [complianceOpen, engineMode, isPreviewMode, handleRunComplianceAudit]);
 
   const handleChaosUpdated = (newChaos: ChaosSnapshot) => {
     setOverview((prev) => {
@@ -390,6 +483,9 @@ export default function Workbench() {
         reqCount={reqCount}
         error5xxCount={error5xxCount}
         chaosArmed={chaosArmed}
+        complianceOpen={complianceOpen}
+        complianceReport={complianceReport}
+        onToggleCompliance={() => setComplianceOpen((prev) => !prev)}
         onOpenProbe={() => setProbeModalOpen(true)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onRetryConnection={handleRetryConnection}
@@ -458,40 +554,58 @@ export default function Workbench() {
           </div>
         </Tabs.Root>
 
-        {/* Pane 2 — Center Live Traffic Stream */}
-        <section className="flex min-h-[360px] lg:min-h-0 min-w-0 flex-col bg-panel overflow-hidden">
-          <TrafficPanel
-            events={events}
-            selectedEventId={selectedEvent?.id ?? null}
-            onSelectEvent={handleSelectEvent}
-            onFireProbe={handleFireProbe}
-            onRunProbeSuite={handleRunProbeSuite}
-            onClearTraffic={handleClearTraffic}
-            autoRefresh={autoRefresh}
-            onToggleAutoRefresh={() => setAutoRefresh((prev) => !prev)}
-            probingSuite={probingSuite}
-            probingPath={probingPath}
-            isOffline={isOffline}
-            isPreviewMode={isPreviewMode}
-            engineUrl={engineUrl}
-            onLoadSampleTraffic={handleEnterPreviewMode}
-            onRetryConnection={handleRetryConnection}
-          />
-        </section>
+        {complianceOpen ? (
+          <section className="lg:col-span-2 flex min-h-[420px] lg:min-h-0 min-w-0 flex-col bg-panel overflow-hidden">
+            <CompliancePanel
+              report={complianceReport}
+              running={complianceRunning}
+              error={complianceError}
+              isOffline={isOffline}
+              isPreviewMode={isPreviewMode}
+              onRunAudit={() => void handleRunComplianceAudit()}
+              onClose={() => setComplianceOpen(false)}
+              onEnterPreviewMode={handleEnterPreviewMode}
+              onRetryConnection={() => void handleRetryConnection()}
+            />
+          </section>
+        ) : (
+          <>
+            {/* Pane 2 — Center Live Traffic Stream */}
+            <section className="flex min-h-[360px] lg:min-h-0 min-w-0 flex-col bg-panel overflow-hidden">
+              <TrafficPanel
+                events={events}
+                selectedEventId={selectedEvent?.id ?? null}
+                onSelectEvent={handleSelectEvent}
+                onFireProbe={handleFireProbe}
+                onRunProbeSuite={handleRunProbeSuite}
+                onClearTraffic={handleClearTraffic}
+                autoRefresh={autoRefresh}
+                onToggleAutoRefresh={() => setAutoRefresh((prev) => !prev)}
+                probingSuite={probingSuite}
+                probingPath={probingPath}
+                isOffline={isOffline}
+                isPreviewMode={isPreviewMode}
+                engineUrl={engineUrl}
+                onLoadSampleTraffic={handleEnterPreviewMode}
+                onRetryConnection={handleRetryConnection}
+              />
+            </section>
 
-        {/* Pane 3 — Right Docked Inspector Pane (Desktop) */}
-        <section className="hidden lg:flex min-h-0 flex-col bg-panel overflow-hidden">
-          <InspectorPane
-            event={selectedEvent}
-            probeResult={currentProbeResult}
-            anchor={overview?.anchor ?? null}
-            onClose={() => setSelectedEvent(null)}
-            onFireProbe={handleFireProbe}
-            onReplaySuccess={handleReplaySuccess}
-            isOffline={isOffline}
-            isPreviewMode={isPreviewMode}
-          />
-        </section>
+            {/* Pane 3 — Right Docked Inspector Pane (Desktop) */}
+            <section className="hidden lg:flex min-h-0 flex-col bg-panel overflow-hidden">
+              <InspectorPane
+                event={selectedEvent}
+                probeResult={currentProbeResult}
+                anchor={overview?.anchor ?? null}
+                onClose={() => setSelectedEvent(null)}
+                onFireProbe={handleFireProbe}
+                onReplaySuccess={handleReplaySuccess}
+                isOffline={isOffline}
+                isPreviewMode={isPreviewMode}
+              />
+            </section>
+          </>
+        )}
       </main>
 
       {/* Mobile / Narrow Viewport Request Drawer (Radix Dialog) */}

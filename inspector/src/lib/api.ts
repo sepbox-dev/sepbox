@@ -4,6 +4,7 @@ import {
   AdminSummary,
   ChaosConfigUpdate,
   ChaosSnapshot,
+  ComplianceReport,
   HealthResponse,
   ProbeResult,
   TrafficEvent,
@@ -143,7 +144,8 @@ export async function retryLiveConnection(): Promise<EngineMode> {
 
 async function requestLive<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS
 ): Promise<T> {
   const mode = await ensureEngineReachable();
   if (mode === "offline") {
@@ -153,13 +155,17 @@ async function requestLive<T>(
   const engineUrl = getEngineUrl();
   const url = `${engineUrl}${path}`;
   try {
-    const res = await fetchWithTimeout(url, {
-      ...options,
-      headers: {
-        Accept: "application/json",
-        ...(options.headers || {}),
+    const res = await fetchWithTimeout(
+      url,
+      {
+        ...options,
+        headers: {
+          Accept: "application/json",
+          ...(options.headers || {}),
+        },
       },
-    });
+      timeoutMs
+    );
 
     setEngineMode("live");
 
@@ -201,6 +207,10 @@ export async function fetchOverview(): Promise<AdminOverview> {
 
 export async function fetchAdminSummary(): Promise<AdminSummary> {
   return requestLive<AdminSummary>("/admin/summary");
+}
+
+export async function fetchComplianceReport(): Promise<ComplianceReport> {
+  return requestLive<ComplianceReport>("/admin/compliance", {}, 15000);
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
