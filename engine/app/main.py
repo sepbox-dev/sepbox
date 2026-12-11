@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.chaos import chaos_middleware, router as chaos_router
+from app.compliance import router as compliance_router
 from app.config import get_anchor_keypair, get_settings
 from app.db import check_database_connection, get_db
 from app.inspector import router as inspector_router, traffic_inspector_middleware
@@ -63,6 +64,7 @@ def create_app() -> FastAPI:
     application.include_router(sep24_router)
     application.include_router(sep38_router)
     application.include_router(chaos_router)
+    application.include_router(compliance_router)
     application.include_router(webhooks_router)
     application.include_router(inspector_router)
 

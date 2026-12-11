@@ -43,6 +43,7 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "accept-encoding",
         "x-request-id",
         "x-sepbox-chaos-injected",
+        "x-sepbox-internal",
     }
 )
 _ALLOWED_REPLAY_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
@@ -211,7 +212,11 @@ def _store_traffic_entry(
 
 async def traffic_inspector_middleware(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/admin/") or request.method == "OPTIONS":
+    if (
+        path.startswith("/admin/")
+        or request.method == "OPTIONS"
+        or request.headers.get("x-sepbox-internal", "").lower() == "compliance"
+    ):
         return await call_next(request)
 
     request_id = getattr(request.state, "request_id", "") or get_request_id()
